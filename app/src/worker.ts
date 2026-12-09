@@ -300,6 +300,125 @@ export default {
       }
     }
 
+    if (url.pathname === "/api/my/assignments" && request.method === "GET") {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const rows = await env.DB.prepare(`SELECT a.id AS assignment_id, a.status AS assignment_status, a.deadline_at,
+          r.id AS research_id, r.title, r.objective, r.status AS research_status, r.opens_at, r.closes_at,
+          v.alternative_method, s.status AS session_status, s.last_saved_at
+        FROM expert_assignments a JOIN researches r ON r.id = a.research_id
+        JOIN research_versions v ON v.id = a.research_version_id
+        LEFT JOIN evaluation_sessions s ON s.assignment_id = a.id
+        WHERE a.expert_id = ? ORDER BY COALESCE(a.deadline_at, r.closes_at, '9999')`).bind(user.id).all();
+      return json({ assignments: rows.results ?? [] });
+    }
+
+    const researchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})(?:\/(activate))?$/i);
+    if (researchRoute && ["GET", "PUT", "POST"].includes(request.method)) {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const [, researchId, action] = researchRoute;
+      const research = await env.DB.prepare(`SELECT r.*, v.id AS version_id, v.version_number, v.alternative_method, v.definition_json
+        FROM researches r JOIN research_versions v ON v.research_id = r.id
+        WHERE r.id = ? ORDER BY v.version_number DESC LIMIT 1`).bind(researchId).first<Record<string, unknown>>();
+      if (!research) return json({ error: "Исследование не найдено." }, 404);
+      const role = await workspaceRole(env, String(user.id), String(research.workspace_id));
+      if (role !== "admin") return json({ error: role ? "Недостаточно прав." : "Исследование не найдено." }, role ? 403 : 404);
+      const versionId = String(research.version_id);
+      if (request.method === "GET") {
+        const [nodes, assignments] = await Promise.all([
+          env.DB.prepare(`SELECT id, parent_id, node_type, position, title, description FROM hierarchy_nodes
+            WHERE research_version_id = ? ORDER BY node_type, parent_id, position`).bind(versionId).all(),
+          env.DB.prepare(`SELECT a.id, a.status, a.deadline_at, u.login, u.display_name FROM expert_assignments a
+            JOIN user_accounts u ON u.id = a.expert_id WHERE a.research_id = ? ORDER BY u.display_name COLLATE NOCASE`).bind(researchId).all(),
+        ]);
+        return json({ research, nodes: nodes.results ?? [], assignments: assignments.results ?? [] });
+      }
+      if (action === "activate" && request.method === "POST") {
+        const closesAt = research.closes_at ? Date.parse(String(research.closes_at)) : NaN;
+        if (research.status !== "draft") return json({ error: "Запустить можно только черновик." }, 409);
+        if (!Number.isFinite(closesAt) || closesAt <= Date.now()) return json({ error: "Укажите будущий срок окончания оценивания." }, 422);
+        const root = await env.DB.prepare(`SELECT id FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'goal' AND parent_id IS NULL`).bind(versionId).first<{ id: string }>();
+        if (!root) return json({ error: "Сначала сохраните цель и структуру исследования." }, 422);
+        const leaves = await env.DB.prepare(`SELECT c.id FROM hierarchy_nodes c
+          WHERE c.research_version_id = ? AND c.node_type IN ('criterion','subcriterion')
+          AND NOT EXISTS (SELECT 1 FROM hierarchy_nodes child WHERE child.parent_id = c.id AND child.node_type = 'subcriterion')`)
+          .bind(versionId).all<{ id: string }>();
+        if (!leaves.results?.length) return json({ error: "Добавьте хотя бы один критерий." }, 422);
+        for (const leaf of leaves.results) {
+          const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM hierarchy_nodes WHERE research_version_id = ? AND parent_id = ? AND node_type = 'alternative'")
+            .bind(versionId, leaf.id).first<{ count: number }>();
+          if (Number(count?.count ?? 0) < 2) return json({ error: "Для каждого критерия или подкритерия добавьте минимум две альтернативы." }, 422);
+        }
+        const assigned = await env.DB.prepare("SELECT COUNT(*) AS count FROM expert_assignments WHERE research_id = ?").bind(researchId).first<{ count: number }>();
+        if (Number(assigned?.count ?? 0) < 1) return json({ error: "Назначьте хотя бы одного эксперта." }, 422);
+        const now = new Date().toISOString();
+        const startsAt = research.opens_at ? Date.parse(String(research.opens_at)) : Date.now();
+        const status = startsAt > Date.now() ? "scheduled" : "active";
+        await env.DB.batch([
+          env.DB.prepare("UPDATE researches SET status = ?, updated_at = ? WHERE id = ? AND status = 'draft'").bind(status, now, researchId),
+          env.DB.prepare("UPDATE expert_assignments SET status = 'active' WHERE research_id = ? AND status = 'invited'").bind(researchId),
+          auditStatement(env, String(research.workspace_id), String(user.id), "research.activated", "research", researchId, { status }, now),
+        ]);
+        return json({ research: { id: researchId, status } });
+      }
+      if (request.method === "PUT" && !action) {
+        if (research.status !== "draft") return json({ error: "Редактировать структуру можно только в черновике." }, 409);
+        try {
+          const body = await readJson(request, 128 * 1024) as Record<string, unknown>;
+          const goal = typeof body.goal === "string" ? body.goal.trim() : "";
+          const criteria = body.criteria;
+          const alternatives = body.alternatives;
+          const isTitle = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0 && x.trim().length <= 180;
+          if (!isTitle(goal) || !Array.isArray(criteria) || criteria.length < 1 || criteria.length > 50 || !Array.isArray(alternatives) || alternatives.length < 2 || alternatives.length > 200 || criteria.some((c) => !c || typeof c !== "object" || !isTitle((c as Record<string, unknown>).title) || !Array.isArray((c as Record<string, unknown>).subcriteria) || ((c as Record<string, unknown>).subcriteria as unknown[]).length > 50 || ((c as Record<string, unknown>).subcriteria as unknown[]).some((s) => !isTitle(s))) || alternatives.some((a) => !isTitle(a))) {
+            return json({ error: "Укажите цель, от 1 до 50 критериев, до 50 подкритериев на критерий и от 2 до 200 альтернатив." }, 422);
+          }
+          const norm = (v: string) => v.trim().toLocaleLowerCase("ru-RU");
+          if (new Set((criteria as Array<{ title: string }>).map((c) => norm(c.title))).size !== criteria.length || new Set((alternatives as string[]).map(norm)).size !== alternatives.length) return json({ error: "Названия критериев и альтернатив должны быть уникальны в своих списках." }, 422);
+          const leaves = (criteria as Array<{ subcriteria: string[] }>).reduce((total, c) => total + Math.max(1, c.subcriteria.length), 0);
+          if (leaves * alternatives.length > 4000) return json({ error: "Слишком большая структура: сократите число листовых критериев или альтернатив." }, 422);
+          const now = new Date().toISOString();
+          const goalId = newId();
+          const statements: D1Statement[] = [
+            env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'alternative'").bind(versionId),
+            env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'subcriterion'").bind(versionId),
+            env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'criterion'").bind(versionId),
+            env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'goal'").bind(versionId),
+            env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, NULL, 'goal', 0, ?, ?)").bind(goalId, versionId, goal, now),
+          ];
+          let leafCount = 0;
+          (criteria as Array<{ title: string; subcriteria: string[] }>).forEach((criterion, ci) => {
+            const criterionId = newId();
+            statements.push(env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, ?, 'criterion', ?, ?, ?)")
+              .bind(criterionId, versionId, goalId, ci, criterion.title.trim(), now));
+            const subcriteria = criterion.subcriteria.map((s) => s.trim());
+            const criterionLeaves = subcriteria.length ? subcriteria.map((title, si) => {
+              const id = newId();
+              statements.push(env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, ?, 'subcriterion', ?, ?, ?)")
+                .bind(id, versionId, criterionId, si, title, now));
+              return id;
+            }) : [criterionId];
+            for (const parentId of criterionLeaves) {
+              leafCount++;
+              (alternatives as string[]).forEach((alternative, ai) => {
+                statements.push(env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, ?, 'alternative', ?, ?, ?)")
+                  .bind(newId(), versionId, parentId, ai, alternative.trim(), now));
+              });
+            }
+          });
+          statements.push(env.DB.prepare("UPDATE research_versions SET definition_json = ? WHERE id = ?")
+            .bind(JSON.stringify({ goal: goal.trim(), criteria, alternatives, leafCount }), versionId));
+          statements.push(env.DB.prepare("UPDATE researches SET updated_at = ? WHERE id = ?").bind(now, researchId));
+          statements.push(auditStatement(env, String(research.workspace_id), String(user.id), "research.structure_saved", "research_version", versionId, { criteria: criteria.length, leafCriteria: leafCount, alternatives: alternatives.length }, now));
+          await env.DB.batch(statements);
+          return json({ status: "saved", goal: goal.trim(), criteria: criteria.length, leafCriteria: leafCount, alternatives: alternatives.length });
+        } catch (error) {
+          if (error instanceof AHPValidationError) return json({ error: error.message }, 422);
+          return json({ error: "Не удалось сохранить структуру." }, 500);
+        }
+      }
+    }
+
     if (url.pathname === "/api/ahp/pairwise/analyze" && request.method === "POST") {
       try {
         const body = await readJson(request) as { matrix?: unknown };
