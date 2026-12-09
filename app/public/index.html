@@ -84,7 +84,14 @@
             </form>
           </section>
         </div>
-        <section id="expert-home" class="admin-card expert-home" hidden><h3>Назначенные исследования</h3><div id="my-assignments" class="research-list"></div></section>
+        <section id="expert-home" class="admin-card expert-home" hidden><h3>Назначенные исследования</h3><div id="my-assignments" class="research-list"></div>
+          <section id="assessment-panel" class="assessment-panel" hidden>
+            <div class="editor-heading"><div><p class="eyebrow">Анкета эксперта</p><h3 id="assessment-title"></h3></div><button id="close-assessment" class="secondary-button" type="button">К списку</button></div>
+            <p id="assessment-status" class="auth-message" role="status" aria-live="polite"></p>
+            <div id="assessment-questions" class="assessment-questions"></div>
+            <div class="editor-actions assessment-actions"><button id="save-assessment" type="button">Сохранить черновик</button><button id="submit-assessment" class="secondary-button" type="button">Отправить анкету</button></div>
+          </section>
+        </section>
         <section class="admin-card research-list-card"><h3>Исследования</h3><div id="research-list" class="research-list"></div></section>
         <section id="research-editor" class="admin-card research-editor" hidden>
           <div class="editor-heading"><div><p class="eyebrow">Черновик</p><h3 id="editor-title">Структура исследования</h3></div><button id="close-editor" class="secondary-button" type="button">Закрыть</button></div>
