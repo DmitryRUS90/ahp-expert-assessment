@@ -43,6 +43,15 @@
         </form>
       </section>
 
+      <section id="bootstrap-panel" class="auth-panel bootstrap-panel" hidden aria-labelledby="bootstrap-title">
+        <div><p class="eyebrow">Первый запуск</p><h2 id="bootstrap-title">Создать администратора</h2><p class="auth-copy">Эта одноразовая форма доступна только при локальном запуске на этом компьютере.</p><p id="bootstrap-message" class="auth-message" role="status" aria-live="polite"></p></div>
+        <form id="bootstrap-form" class="login-form">
+          <label>Логин<input name="login" autocomplete="username" required minlength="3" maxlength="120" value="dmitryrus" /></label>
+          <label>Пароль<input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256" /></label>
+          <button type="submit">Создать и войти</button>
+        </form>
+      </section>
+
       <section id="dashboard" class="dashboard" hidden aria-labelledby="dashboard-title">
         <div class="dashboard-heading">
           <div><p class="eyebrow">Рабочее пространство</p><h2 id="dashboard-title">Кабинет администратора</h2><p id="signed-in-as" class="auth-copy"></p></div>
