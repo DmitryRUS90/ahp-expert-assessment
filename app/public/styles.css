@@ -42,7 +42,7 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .login-form input:focus { border-color: #83dcc7; }
 .login-form button { margin-top: 4px; padding: 12px; border: 0; border-radius: 9px; background: #7dd8c2; color: #102b32; font: inherit; font-weight: 700; cursor: pointer; }
 .dashboard { margin: 30px 0; }
-.dashboard[hidden], .admin-grid[hidden], .research-list-card[hidden], .auth-panel[hidden] { display: none; }
+.dashboard[hidden], .admin-grid[hidden], .research-list-card[hidden], .auth-panel[hidden], .research-editor[hidden], .expert-home[hidden] { display: none; }
 .dashboard-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding: 25px 0 10px; }
 .dashboard-heading h2 { margin: 0; font-size: 25px; }
 .dashboard-heading .eyebrow { margin-bottom: 10px; }
@@ -61,6 +61,15 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .research-row { display: grid; gap: 5px; padding: 14px; border-radius: 10px; background: rgba(16, 26, 45, .72); }
 .research-row span { color: #83dcc7; font-size: 12px; }
 .research-row p { margin: 0; color: #b6c4d9; font-size: 13px; }
+.research-row button { justify-self: start; margin-top: 6px; padding: 8px 11px; border: 1px solid rgba(125, 216, 194, .4); border-radius: 8px; background: transparent; color: #83dcc7; font: inherit; font-size: 12px; cursor: pointer; }
+.research-editor { margin-top: 18px; }
+.editor-heading { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 20px; }
+.editor-heading .eyebrow { margin-bottom: 8px; }
+.editor-heading h3 { margin: 0; }
+.editor-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.editor-actions button { padding: 11px 14px; border: 0; border-radius: 9px; background: #7dd8c2; color: #102b32; font: inherit; font-weight: 700; cursor: pointer; }
+.editor-actions .secondary-button { border: 1px solid rgba(226, 236, 255, .2); background: transparent; color: #edf2fb; }
+.expert-home { margin: 18px 0; }
 .auth-message.error { color: #ff9a94; }
 .page-footer { display: flex; justify-content: space-between; gap: 16px; padding: 28px 0 36px; color: #8494ad; font-size: 12px; line-height: 1.5; }
 @media (max-width: 680px) {
