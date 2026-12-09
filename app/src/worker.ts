@@ -124,6 +124,49 @@ function auditStatement(env: Env, workspaceId: string, actorId: string, action: 
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(newId(), workspaceId, actorId, action, objectType, objectId, JSON.stringify(details), now);
 }
 
+interface HierarchyNode { id: string; parent_id: string | null; node_type: string; position: number; title: string }
+interface EvaluationQuestion { key: string; type: "rating" | "pairwise"; groupTitle: string; itemTitle?: string; firstTitle?: string; secondTitle?: string }
+
+function evaluationQuestions(nodes: HierarchyNode[], method: string): EvaluationQuestion[] {
+  const childrenOf = (parentId: string) => nodes.filter((node) => node.parent_id === parentId).sort((a, b) => a.position - b.position);
+  const goal = nodes.find((node) => node.node_type === "goal" && node.parent_id === null);
+  if (!goal) return [];
+  const topCriteria = childrenOf(goal.id).filter((node) => node.node_type === "criterion");
+  const questions: EvaluationQuestion[] = [];
+  const compareGroup = (parent: HierarchyNode, items: HierarchyNode[]) => {
+    for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
+      questions.push({ key: `pairwise:${parent.id}:${items[i].id}:${items[j].id}`, type: "pairwise", groupTitle: parent.title, firstTitle: items[i].title, secondTitle: items[j].title });
+    }
+  };
+  compareGroup(goal, topCriteria);
+  for (const criterion of topCriteria) {
+    const subcriteria = childrenOf(criterion.id).filter((node) => node.node_type === "subcriterion");
+    const leaves = subcriteria.length ? subcriteria : [criterion];
+    if (subcriteria.length) compareGroup(criterion, subcriteria);
+    for (const leaf of leaves) {
+      const alternatives = childrenOf(leaf.id).filter((node) => node.node_type === "alternative");
+      if (method === "rating_1_7") {
+        for (const alternative of alternatives) questions.push({ key: `rating:${leaf.id}:${alternative.id}`, type: "rating", groupTitle: leaf.title, itemTitle: alternative.title });
+      } else compareGroup(leaf, alternatives);
+    }
+  }
+  return questions;
+}
+
+function evaluationWindow(assignment: Record<string, unknown>, now = Date.now()): { status: "scheduled" | "open" | "closed"; deadline: string | null } {
+  const openValue = assignment.opens_at ? Date.parse(String(assignment.opens_at)) : null;
+  const deadlines = [assignment.deadline_at, assignment.closes_at].filter(Boolean).map((value) => Date.parse(String(value)));
+  const deadlineMs = deadlines.length ? Math.min(...deadlines) : null;
+  const status = assignment.research_status === "archived" || assignment.research_status === "closed" || (deadlineMs !== null && now >= deadlineMs)
+    ? "closed"
+    : (openValue !== null && now < openValue) || assignment.research_status === "draft" ? "scheduled" : "open";
+  return { status, deadline: deadlineMs === null ? null : new Date(deadlineMs).toISOString() };
+}
+
+async function saveResponseBatch(env: Env, statements: D1Statement[]): Promise<void> {
+  for (let i = 0; i < statements.length; i += 200) await env.DB.batch(statements.slice(i, i + 200));
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -320,6 +363,118 @@ export default {
       return json({ assignments: rows.results ?? [] });
     }
 
+    const myAssignmentRoute = url.pathname.match(/^\/api\/my\/assignments\/([0-9a-f-]{36})(?:\/(save|submit))?$/i);
+    if (myAssignmentRoute && ["GET", "POST"].includes(request.method)) {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const [, assignmentId, action] = myAssignmentRoute;
+      const assignment = await env.DB.prepare(`SELECT a.id, a.expert_id, a.status AS assignment_status, a.deadline_at,
+          r.id AS research_id, r.title, r.objective, r.status AS research_status, r.opens_at, r.closes_at,
+          r.timezone, r.workspace_id, v.id AS version_id, v.alternative_method
+        FROM expert_assignments a JOIN researches r ON r.id = a.research_id
+        JOIN research_versions v ON v.id = a.research_version_id
+        WHERE a.id = ? AND a.expert_id = ?`).bind(assignmentId, user.id).first<Record<string, unknown>>();
+      if (!assignment) return json({ error: "Назначенное исследование не найдено." }, 404);
+      const window = evaluationWindow(assignment);
+      const nodesResult = await env.DB.prepare(`SELECT id, parent_id, node_type, position, title FROM hierarchy_nodes
+        WHERE research_version_id = ? ORDER BY position`).bind(assignment.version_id).all<HierarchyNode>();
+      const nodes = nodesResult.results ?? [];
+      const questions = evaluationQuestions(nodes, String(assignment.alternative_method));
+      const existingSession = await env.DB.prepare(`SELECT id, status, last_saved_at, submitted_at FROM evaluation_sessions
+        WHERE assignment_id = ? ORDER BY attempt_number DESC LIMIT 1`).bind(assignmentId).first<{ id: string; status: string; last_saved_at: string | null; submitted_at: string | null }>();
+
+      if (request.method === "GET" && !action) {
+        const saved = existingSession ? await env.DB.prepare("SELECT response_key, payload_json, revision_number FROM judgments WHERE evaluation_session_id = ?")
+          .bind(existingSession.id).all<{ response_key: string; payload_json: string; revision_number: number }>() : { results: [] };
+        const responses: Record<string, number> = {};
+        for (const item of saved.results ?? []) {
+          try { responses[item.response_key] = JSON.parse(item.payload_json).value; } catch { /* malformed historical record is not echoed */ }
+        }
+        const writableAssignment = ["invited", "active"].includes(String(assignment.assignment_status));
+        return json({ assignment, status: window.status, deadline: window.deadline, editable: window.status === "open" && writableAssignment, submitted: assignment.assignment_status === "submitted" || existingSession?.status === "submitted", session: existingSession, questions, responses });
+      }
+
+      if (request.method === "POST" && (action === "save" || action === "submit")) {
+        if (window.status !== "open") return json({ error: window.status === "scheduled" ? "Оценивание ещё не началось." : "Срок оценивания завершён; доступен только просмотр." }, 423);
+        if (assignment.assignment_status === "submitted" || existingSession?.status === "submitted") return json({ error: "Анкета уже отправлена и закрыта для изменений." }, 409);
+        if (!["invited", "active"].includes(String(assignment.assignment_status))) return json({ error: "Назначение закрыто для изменений." }, 423);
+        if (!questions.length) return json({ error: "В исследовании ещё нет вопросов для оценивания." }, 409);
+        let body: Record<string, unknown> = {};
+        if (action === "save") {
+          try { body = await readJson(request, 256 * 1024) as Record<string, unknown>; }
+          catch (error) { return json({ error: error instanceof Error ? error.message : "Некорректный запрос." }, 422); }
+          if (!body.responses || typeof body.responses !== "object" || Array.isArray(body.responses)) return json({ error: "Ожидается объект responses." }, 422);
+          const known = new Map(questions.map((question) => [question.key, question]));
+          const responseEntries = Object.entries(body.responses as Record<string, unknown>);
+          if (responseEntries.length > 5000) return json({ error: "Слишком много ответов в одном запросе." }, 413);
+          for (const [key, value] of responseEntries) {
+            const question = known.get(key);
+            if (!question) return json({ error: "Ответ содержит неизвестный вопрос." }, 422);
+            if (question.type === "rating") {
+              if (!Number.isInteger(value) || Number(value) < 1 || Number(value) > 7) return json({ error: "Оценка должна быть целым числом от 1 до 7." }, 422);
+            } else {
+              const allowed = [1/9,1/8,1/7,1/6,1/5,1/4,1/3,1/2,1,2,3,4,5,6,7,8,9];
+              if (typeof value !== "number" || !allowed.includes(value)) return json({ error: "Попарное сравнение должно использовать значения шкалы Саати от 1/9 до 9." }, 422);
+            }
+          }
+          if (!existingSession) {
+            const now = new Date().toISOString();
+            await env.DB.prepare(`INSERT INTO evaluation_sessions (id, assignment_id, attempt_number, status, started_at, created_at)
+              VALUES (?, ?, 1, 'draft', ?, ?) ON CONFLICT(assignment_id, attempt_number) DO NOTHING`).bind(newId(), assignmentId, now, now).run();
+          }
+          const session = existingSession ?? await env.DB.prepare(`SELECT id, status FROM evaluation_sessions WHERE assignment_id = ? ORDER BY attempt_number DESC LIMIT 1`)
+            .bind(assignmentId).first<{ id: string; status: string }>();
+          if (!session) return json({ error: "Не удалось открыть сессию оценивания." }, 500);
+          const oldRows = await env.DB.prepare("SELECT id, response_key, payload_json, revision_number FROM judgments WHERE evaluation_session_id = ?")
+            .bind(session.id).all<{ id: string; response_key: string; payload_json: string; revision_number: number }>();
+          const old = new Map((oldRows.results ?? []).map((row) => [row.response_key, row]));
+          const now = new Date().toISOString();
+          const statements: D1Statement[] = [];
+          for (const [key, value] of Object.entries(body.responses as Record<string, unknown>)) {
+            const payload = JSON.stringify({ value });
+            const previous = old.get(key);
+            if (previous?.payload_json === payload) continue;
+            const judgmentId = previous?.id ?? newId();
+            const revision = (previous?.revision_number ?? 0) + 1;
+            if (previous) {
+              statements.push(env.DB.prepare(`INSERT INTO judgment_revisions (id, judgment_id, revision_number, payload_json, changed_by, change_reason, created_at)
+                VALUES (?, ?, ?, ?, ?, 'expert_autosave', ?)`).bind(newId(), judgmentId, revision, payload, user.id, now));
+              statements.push(env.DB.prepare("UPDATE judgments SET payload_json = ?, revision_number = ?, updated_at = ? WHERE id = ?")
+                .bind(payload, revision, now, judgmentId));
+            } else {
+              statements.push(env.DB.prepare(`INSERT INTO judgments (id, evaluation_session_id, response_key, payload_json, revision_number, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)`).bind(judgmentId, session.id, key, payload, now));
+              statements.push(env.DB.prepare(`INSERT INTO judgment_revisions (id, judgment_id, revision_number, payload_json, changed_by, change_reason, created_at)
+                VALUES (?, ?, 1, ?, ?, 'expert_autosave', ?)`).bind(newId(), judgmentId, payload, user.id, now));
+            }
+          }
+          if (statements.length) await saveResponseBatch(env, statements);
+          await env.DB.batch([
+            env.DB.prepare("UPDATE evaluation_sessions SET status = 'draft', last_saved_at = ? WHERE id = ? AND status != 'submitted'").bind(now, session.id),
+            env.DB.prepare("UPDATE expert_assignments SET status = 'active' WHERE id = ? AND status IN ('invited','active')").bind(assignmentId),
+          ]);
+        }
+
+        if (action === "submit") {
+          const session = existingSession;
+          if (!session) return json({ error: "Сначала сохраните ответы." }, 422);
+          const saved = await env.DB.prepare("SELECT response_key FROM judgments WHERE evaluation_session_id = ?").bind(session.id).all<{ response_key: string }>();
+          const answerKeys = new Set((saved.results ?? []).map((row) => row.response_key));
+          const missing = questions.filter((question) => !answerKeys.has(question.key));
+          if (missing.length) return json({ error: `Анкета заполнена не полностью: осталось ответить на ${missing.length} вопросов.`, missing: missing.map((question) => question.key) }, 422);
+          const now = new Date().toISOString();
+          await env.DB.batch([
+            env.DB.prepare("UPDATE evaluation_sessions SET status = 'submitted', submitted_at = ?, last_saved_at = ? WHERE id = ? AND status != 'submitted'").bind(now, now, session.id),
+            env.DB.prepare("UPDATE expert_assignments SET status = 'submitted', submitted_at = ?, closed_at = ? WHERE id = ? AND status != 'submitted'").bind(now, now, assignmentId),
+            auditStatement(env, String(assignment.workspace_id), String(user.id), "evaluation.submitted", "assignment", assignmentId, { responseCount: questions.length }, now),
+          ]);
+          return json({ status: "submitted", submittedAt: now, responseCount: questions.length });
+        }
+        const session = existingSession ?? await env.DB.prepare("SELECT id, last_saved_at FROM evaluation_sessions WHERE assignment_id = ? ORDER BY attempt_number DESC LIMIT 1").bind(assignmentId).first<{ id: string; last_saved_at: string | null }>();
+        return json({ status: "saved", savedAt: new Date().toISOString(), sessionId: session?.id });
+      }
+    }
+
     const researchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})(?:\/(activate))?$/i);
     if (researchRoute && ["GET", "PUT", "POST"].includes(request.method)) {
       const user = await currentUser(request, env);
@@ -357,6 +512,10 @@ export default {
             .bind(versionId, leaf.id).first<{ count: number }>();
           if (Number(count?.count ?? 0) < 2) return json({ error: "Для каждого критерия или подкритерия добавьте минимум две альтернативы." }, 422);
         }
+        const modelNodes = await env.DB.prepare("SELECT id, parent_id, node_type, position, title FROM hierarchy_nodes WHERE research_version_id = ? ORDER BY position")
+          .bind(versionId).all<HierarchyNode>();
+        const questionCount = evaluationQuestions(modelNodes.results ?? [], String(research.alternative_method)).length;
+        if (questionCount > 2500) return json({ error: "В этой версии слишком много вопросов на одного эксперта (более 2500). Сократите число критериев или альтернатив." }, 422);
         const assigned = await env.DB.prepare("SELECT COUNT(*) AS count FROM expert_assignments WHERE research_id = ?").bind(researchId).first<{ count: number }>();
         if (Number(assigned?.count ?? 0) < 1) return json({ error: "Назначьте хотя бы одного эксперта." }, 422);
         const now = new Date().toISOString();
