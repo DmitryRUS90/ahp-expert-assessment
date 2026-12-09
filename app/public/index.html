@@ -75,7 +75,19 @@
             </form>
           </section>
         </div>
+        <section id="expert-home" class="admin-card expert-home" hidden><h3>Назначенные исследования</h3><div id="my-assignments" class="research-list"></div></section>
         <section class="admin-card research-list-card"><h3>Исследования</h3><div id="research-list" class="research-list"></div></section>
+        <section id="research-editor" class="admin-card research-editor" hidden>
+          <div class="editor-heading"><div><p class="eyebrow">Черновик</p><h3 id="editor-title">Структура исследования</h3></div><button id="close-editor" class="secondary-button" type="button">Закрыть</button></div>
+          <form id="structure-form" class="stack-form">
+            <label>Цель исследования<input name="goal" required maxlength="180" /></label>
+            <label>Критерии<textarea name="criteria" rows="8" required placeholder="Критерий 1&#10;  Подкритерий 1.1&#10;  Подкритерий 1.2&#10;Критерий 2"></textarea></label>
+            <p class="card-help">Каждая строка без отступа — критерий. Строки с отступом в два пробела — его подкритерии. Если подкритериев нет, критерий сам становится конечным. Уровень вложенности — один.</p>
+            <label>Альтернативы<textarea name="alternatives" rows="6" required placeholder="Вариант 1&#10;Вариант 2"></textarea></label>
+            <p class="card-help">Один и тот же список альтернатив будет оцениваться по каждому конечному критерию.</p>
+            <div class="editor-actions"><button type="submit">Сохранить структуру</button><button id="activate-research" class="secondary-button" type="button">Запустить оценивание</button></div>
+          </form>
+        </section>
       </section>
 
       <section class="mode-grid" aria-label="Режимы оценивания">
