@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101a2d" />
+    <title>Экспертная оценка — AHP</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <a class="brand" href="/" aria-label="На главную">
+          <span class="brand-mark">A</span>
+          <span>Экспертная оценка</span>
+        </a>
+        <span class="method-tag">Метод анализа иерархий</span>
+      </header>
+
+      <section class="hero" aria-labelledby="page-title">
+        <p class="eyebrow">AHP · Saaty</p>
+        <h1 id="page-title">Решения, основанные<br />на экспертных оценках</h1>
+        <p class="hero-copy">
+          Платформа для проведения исследований, сравнения альтернатив и прозрачного расчёта приоритетов.
+        </p>
+        <div class="service-status" role="status" aria-live="polite">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-text">Проверяем доступность сервиса…</span>
+        </div>
+      </section>
+
+      <section class="mode-grid" aria-label="Режимы оценивания">
+        <article class="mode-card">
+          <span class="mode-index">01</span>
+          <h2>Попарные сравнения</h2>
+          <p>Эксперт сопоставляет критерии или альтернативы по относительной значимости.</p>
+          <span class="mode-foot">Веса · CR · ранжирование</span>
+        </article>
+        <article class="mode-card featured">
+          <span class="mode-index">02</span>
+          <h2>Оценка по шкале 1–7</h2>
+          <p>Эксперт оценивает соответствие каждого объекта критерию на линейной шкале.</p>
+          <span class="mode-foot">Быстро · понятно · сопоставимо</span>
+        </article>
+      </section>
+
+      <footer class="page-footer">
+        <span>Индивидуальные оценки доступны только их авторам.</span>
+        <span>Групповой результат открывается после завершения исследования.</span>
+      </footer>
+    </main>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
+
