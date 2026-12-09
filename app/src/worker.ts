@@ -112,6 +112,17 @@ async function currentUser(request: Request, env: Env): Promise<Record<string, u
 
 function newId(): string { return crypto.randomUUID(); }
 
+async function workspaceRole(env: Env, userId: string, workspaceId: string): Promise<string | null> {
+  const row = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?")
+    .bind(userId, workspaceId).first<{ role: string }>();
+  return row?.role ?? null;
+}
+
+function auditStatement(env: Env, workspaceId: string, actorId: string, action: string, objectType: string, objectId: string, details: unknown, now: string): D1Statement {
+  return env.DB.prepare(`INSERT INTO audit_events (id, workspace_id, actor_id, action, object_type, object_id, details_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(newId(), workspaceId, actorId, action, objectType, objectId, JSON.stringify(details), now);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -191,6 +202,102 @@ export default {
       const response = json({ status: "signed_out" });
       response.headers.append("set-cookie", clearSessionCookie());
       return response;
+    }
+
+    const workspaceRoute = url.pathname.match(/^\/api\/workspaces\/([0-9a-f-]{36})\/(experts|researches)$/i);
+    if (workspaceRoute && ["GET", "POST"].includes(request.method)) {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const [, workspaceId, resource] = workspaceRoute;
+      const role = await workspaceRole(env, String(user.id), workspaceId);
+      if (!role) return json({ error: "Рабочее пространство не найдено." }, 404);
+      if (request.method === "POST" && role !== "admin") return json({ error: "Недостаточно прав." }, 403);
+      try {
+        if (resource === "experts" && request.method === "GET") {
+          const experts = await env.DB.prepare(`SELECT u.id, u.login, u.display_name, u.is_active, wm.created_at AS added_at
+            FROM workspace_memberships wm JOIN user_accounts u ON u.id = wm.user_id
+            WHERE wm.workspace_id = ? AND wm.role = 'expert' ORDER BY u.display_name COLLATE NOCASE`)
+            .bind(workspaceId).all();
+          return json({ experts: experts.results ?? [] });
+        }
+        if (resource === "experts" && request.method === "POST") {
+          const body = await readJson(request, 8 * 1024) as Record<string, unknown>;
+          if (!validLogin(body.login) || typeof body.displayName !== "string" || body.displayName.trim().length < 1 || body.displayName.length > 120 || (body.password !== undefined && !validPassword(body.password))) {
+            return json({ error: "Укажите логин, имя и при создании нового аккаунта пароль длиной не менее 12 символов." }, 422);
+          }
+          const now = new Date().toISOString();
+          let account = await env.DB.prepare("SELECT id, display_name FROM user_accounts WHERE login = ? COLLATE NOCASE")
+            .bind(body.login.trim()).first<{ id: string; display_name: string }>();
+          const isNew = !account;
+          if (isNew && !validPassword(body.password)) return json({ error: "Для нового эксперта задайте пароль длиной не менее 12 символов." }, 422);
+          if (account) {
+            const existing = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
+              .bind(workspaceId, account.id).first<{ role: string }>();
+            if (existing) return json({ error: existing.role === "expert" ? "Этот эксперт уже добавлен." : "Пользователь уже имеет права администратора в этом пространстве." }, 409);
+          } else {
+            account = { id: newId(), display_name: body.displayName.trim() };
+          }
+          const statements: D1Statement[] = [];
+          if (isNew) statements.push(env.DB.prepare(`INSERT INTO user_accounts (id, login, display_name, password_hash, is_active, must_change_password, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 1, 0, ?, ?)`)
+            .bind(account.id, body.login.trim(), body.displayName.trim(), await hashPassword(String(body.password)), now, now));
+          statements.push(env.DB.prepare("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'expert', ?)")
+            .bind(workspaceId, account.id, now));
+          statements.push(auditStatement(env, workspaceId, String(user.id), "expert.added", "user", account.id, { created: isNew }, now));
+          await env.DB.batch(statements);
+          return json({ expert: { id: account.id, login: body.login.trim(), displayName: body.displayName.trim(), created: isNew } }, 201);
+        }
+        if (resource === "researches" && request.method === "GET") {
+          const researches = await env.DB.prepare(`SELECT r.id, r.title, r.objective, r.timezone, r.opens_at, r.closes_at, r.status, r.updated_at,
+              v.id AS version_id, v.version_number, v.alternative_method,
+              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id) AS expert_count
+            FROM researches r LEFT JOIN research_versions v ON v.research_id = r.id
+              AND v.version_number = (SELECT MAX(v2.version_number) FROM research_versions v2 WHERE v2.research_id = r.id)
+            WHERE r.workspace_id = ? ORDER BY r.updated_at DESC`).bind(workspaceId).all();
+          return json({ researches: researches.results ?? [] });
+        }
+        if (resource === "researches" && request.method === "POST") {
+          const body = await readJson(request, 12 * 1024) as Record<string, unknown>;
+          const title = typeof body.title === "string" ? body.title.trim() : "";
+          const objective = typeof body.objective === "string" ? body.objective.trim() : "";
+          const timezone = typeof body.timezone === "string" ? body.timezone.trim() : "";
+          const method = body.method;
+          const expertIds = body.expertIds === undefined ? [] : body.expertIds;
+          const opensAt = body.opensAt == null || body.opensAt === "" ? null : Date.parse(String(body.opensAt));
+          const closesAt = body.closesAt == null || body.closesAt === "" ? null : Date.parse(String(body.closesAt));
+          if (!title || title.length > 200 || !objective || objective.length > 4000 || !timezone || timezone.length > 80 || !["pairwise", "rating_1_7"].includes(String(method)) || !Array.isArray(expertIds) || expertIds.length > 500 || expertIds.some((id) => typeof id !== "string") || new Set(expertIds).size !== expertIds.length || (opensAt !== null && !Number.isFinite(opensAt)) || (closesAt !== null && !Number.isFinite(closesAt)) || (opensAt !== null && closesAt !== null && closesAt <= opensAt)) {
+            return json({ error: "Проверьте название, цель, часовой пояс, метод и сроки исследования." }, 422);
+          }
+          try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { return json({ error: "Указан неизвестный часовой пояс." }, 422); }
+          for (const expertId of expertIds as string[]) {
+            if (await workspaceRole(env, expertId, workspaceId) !== "expert") return json({ error: "В списке есть пользователь, который не является экспертом этого пространства." }, 422);
+          }
+          const now = new Date().toISOString();
+          const researchId = newId(), versionId = newId();
+          const openIso = opensAt === null ? null : new Date(opensAt).toISOString();
+          const closeIso = closesAt === null ? null : new Date(closesAt).toISOString();
+          const statements: D1Statement[] = [
+            env.DB.prepare(`INSERT INTO researches (id, workspace_id, created_by, title, objective, timezone, opens_at, closes_at, status, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`)
+              .bind(researchId, workspaceId, user.id, title, objective, timezone, openIso, closeIso, now, now),
+            env.DB.prepare(`INSERT INTO research_versions (id, research_id, version_number, alternative_method, algorithm_version, ri_table_version, definition_json, created_by, created_at)
+              VALUES (?, ?, 1, ?, 'ahp-mvp-v1', 'saaty-mvp-v1', '{}', ?, ?)`)
+              .bind(versionId, researchId, method, user.id, now),
+            env.DB.prepare("INSERT INTO publication_states (research_id, state) VALUES (?, 'waiting')").bind(researchId),
+            auditStatement(env, workspaceId, String(user.id), "research.created", "research", researchId, { method }, now),
+          ];
+          for (const expertId of expertIds as string[]) {
+            statements.push(env.DB.prepare(`INSERT INTO expert_assignments (id, research_id, research_version_id, expert_id, status, assigned_at, deadline_at)
+              VALUES (?, ?, ?, ?, 'invited', ?, ?)`)
+              .bind(newId(), researchId, versionId, expertId, now, closeIso));
+          }
+          await env.DB.batch(statements);
+          return json({ research: { id: researchId, versionId, title, objective, timezone, opensAt: openIso, closesAt: closeIso, method, status: "draft", version: 1 } }, 201);
+        }
+      } catch (error) {
+        if (error instanceof AHPValidationError) return json({ error: error.message }, 422);
+        return json({ error: "Не удалось выполнить операцию." }, 500);
+      }
     }
 
     if (url.pathname === "/api/ahp/pairwise/analyze" && request.method === "POST") {
