@@ -2,6 +2,10 @@ const statusDot = document.querySelector("#status-dot");
 const statusText = document.querySelector("#status-text");
 const loginForm = document.querySelector("#login-form");
 const authMessage = document.querySelector("#auth-message");
+const loginPanel = loginForm.closest(".auth-panel");
+const bootstrapPanel = document.querySelector("#bootstrap-panel");
+const bootstrapForm = document.querySelector("#bootstrap-form");
+const bootstrapMessage = document.querySelector("#bootstrap-message");
 const dashboard = document.querySelector("#dashboard");
 const dashboardMessage = document.querySelector("#dashboard-message");
 const expertForm = document.querySelector("#expert-form");
@@ -123,7 +127,8 @@ async function loadExpertAssignments() {
 async function loadAccount() {
   try {
     const result = await api("/api/auth/me");
-    loginForm.closest(".auth-panel").hidden = true;
+    loginPanel.hidden = true;
+    bootstrapPanel.hidden = true;
     dashboard.hidden = false;
     document.querySelector("#signed-in-as").textContent = `Вы вошли как ${result.user.displayName} (${result.user.login}).`;
     const adminWorkspace = result.workspaces.find((space) => space.role === "admin");
@@ -134,16 +139,28 @@ async function loadAccount() {
       document.querySelector("#dashboard-title").textContent = "Кабинет эксперта";
       showDashboardMessage("Здесь отображаются только назначенные вам исследования.");
       await loadExpertAssignments();
-      return;
+      return true;
     }
     activeWorkspaceId = adminWorkspace.id;
     document.querySelector("#dashboard-title").textContent = `Управление: ${adminWorkspace.name}`;
     document.querySelector("input[name=timezone]").value = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     showDashboardMessage("");
     await loadAdminLists();
+    return true;
   } catch {
     // Not signed in; leave the public landing page and login form visible.
+    return false;
   }
+}
+
+async function loadLocalSetup() {
+  try {
+    const state = await api("/api/setup/status");
+    if (state.localSetupAvailable) {
+      loginPanel.hidden = true;
+      bootstrapPanel.hidden = false;
+    }
+  } catch { /* Local setup is unavailable until D1 migrations are applied. */ }
 }
 
 try {
@@ -212,7 +229,28 @@ document.querySelector("#logout-button").addEventListener("click", async () => {
   try { await api("/api/auth/logout", { method: "POST", body: "{}" }); } finally { location.reload(); }
 });
 
-await loadAccount();
+const accountReady = await loadAccount();
+if (!accountReady) await loadLocalSetup();
+
+bootstrapForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(bootstrapForm);
+  const login = String(form.get("login")).trim();
+  const password = String(form.get("password"));
+  const button = bootstrapForm.querySelector("button");
+  button.disabled = true;
+  bootstrapMessage.classList.remove("error");
+  bootstrapMessage.textContent = "Создаём администратора…";
+  try {
+    await api("/api/setup/bootstrap", { method: "POST", body: JSON.stringify({ login, displayName: login, password, workspaceName: "Моё рабочее пространство" }) });
+    await api("/api/auth/login", { method: "POST", body: JSON.stringify({ login, password }) });
+    bootstrapForm.reset();
+    await loadAccount();
+  } catch (error) {
+    bootstrapMessage.classList.add("error");
+    bootstrapMessage.textContent = error.message;
+  } finally { button.disabled = false; }
+});
 
 structureForm.addEventListener("submit", async (event) => {
   event.preventDefault();
