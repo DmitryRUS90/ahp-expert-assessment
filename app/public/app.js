@@ -8,7 +8,11 @@ const expertForm = document.querySelector("#expert-form");
 const researchForm = document.querySelector("#research-form");
 const adminGrid = document.querySelector(".admin-grid");
 const researchListCard = document.querySelector(".research-list-card");
+const researchEditor = document.querySelector("#research-editor");
+const structureForm = document.querySelector("#structure-form");
+const expertHome = document.querySelector("#expert-home");
 let activeWorkspaceId = null;
+let activeResearchId = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { accept: "application/json", ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers } });
@@ -58,7 +62,61 @@ async function loadAdminLists() {
     const name = document.createElement("strong"); name.textContent = item.title;
     const meta = document.createElement("span"); meta.textContent = `${item.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"} · черновик · экспертов: ${item.expert_count}`;
     const objective = document.createElement("p"); objective.textContent = item.objective || "Цель не указана";
-    row.append(name, meta, objective); list.append(row);
+    row.append(name, meta, objective);
+    if (item.status === "draft") {
+      const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Настроить структуру"; edit.dataset.researchId = item.id;
+      edit.addEventListener("click", () => openResearchEditor(item.id, item.title));
+      row.append(edit);
+    }
+    list.append(row);
+  }
+}
+
+async function openResearchEditor(researchId, title) {
+  try {
+    const data = await api(`/api/researches/${researchId}`);
+    activeResearchId = researchId;
+    researchEditor.hidden = false;
+    document.querySelector("#editor-title").textContent = title;
+    const goal = data.nodes.find((node) => node.node_type === "goal");
+    structureForm.elements.goal.value = goal?.title ?? title;
+    const criteria = data.nodes.filter((node) => node.node_type === "criterion").sort((a, b) => a.position - b.position);
+    structureForm.elements.criteria.value = criteria.map((criterion) => {
+      const subs = data.nodes.filter((node) => node.node_type === "subcriterion" && node.parent_id === criterion.id).sort((a, b) => a.position - b.position);
+      return [criterion.title, ...subs.map((sub) => `  ${sub.title}`)].join("\n");
+    }).join("\n");
+    const alternatives = [...new Set(data.nodes.filter((node) => node.node_type === "alternative").map((node) => node.title))];
+    structureForm.elements.alternatives.value = alternatives.join("\n");
+    researchEditor.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (error) { showDashboardMessage(error.message, true); }
+}
+
+function parseCriteriaTree(text) {
+  const rows = text.split(/\r?\n/).filter((line) => line.trim());
+  const criteria = [];
+  let current = null;
+  for (const row of rows) {
+    const indented = /^\s/.test(row);
+    const title = row.trim();
+    if (!indented) { current = { title, subcriteria: [] }; criteria.push(current); }
+    else {
+      if (!current || /^\s{1,1}\S/.test(row) || /^\s{3,}/.test(row)) throw new Error("Подкритерии должны начинаться ровно с двух пробелов и идти после критерия.");
+      current.subcriteria.push(title);
+    }
+  }
+  return criteria;
+}
+
+async function loadExpertAssignments() {
+  const result = await api("/api/my/assignments");
+  const list = document.querySelector("#my-assignments"); list.replaceChildren();
+  if (!result.assignments.length) { const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = "Вам пока не назначено исследований."; list.append(empty); return; }
+  for (const assignment of result.assignments) {
+    const row = document.createElement("article"); row.className = "research-row";
+    const title = document.createElement("strong"); title.textContent = assignment.title;
+    const status = document.createElement("span"); status.textContent = `${assignment.assignment_status === "submitted" ? "Завершено" : "Ожидает оценивания"} · ${assignment.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"}`;
+    const deadline = document.createElement("p"); deadline.textContent = assignment.deadline_at ? `Срок: ${new Date(assignment.deadline_at).toLocaleString()}` : "Срок не задан";
+    row.append(title, status, deadline); list.append(row);
   }
 }
 
@@ -71,9 +129,11 @@ async function loadAccount() {
     const adminWorkspace = result.workspaces.find((space) => space.role === "admin");
     adminGrid.hidden = !adminWorkspace;
     researchListCard.hidden = !adminWorkspace;
+    expertHome.hidden = Boolean(adminWorkspace);
     if (!adminWorkspace) {
       document.querySelector("#dashboard-title").textContent = "Кабинет эксперта";
-      showDashboardMessage("Вход выполнен. Экран экспертного оценивания будет добавлен следующим этапом.");
+      showDashboardMessage("Здесь отображаются только назначенные вам исследования.");
+      await loadExpertAssignments();
       return;
     }
     activeWorkspaceId = adminWorkspace.id;
@@ -153,3 +213,25 @@ document.querySelector("#logout-button").addEventListener("click", async () => {
 });
 
 await loadAccount();
+
+structureForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const criteria = parseCriteriaTree(structureForm.elements.criteria.value);
+    const alternatives = structureForm.elements.alternatives.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+    const result = await api(`/api/researches/${activeResearchId}`, { method: "PUT", body: JSON.stringify({ goal: structureForm.elements.goal.value, criteria, alternatives }) });
+    showDashboardMessage(`Структура сохранена: ${result.criteria} критериев, ${result.leafCriteria} конечных критериев, ${result.alternatives} альтернатив.`);
+  } catch (error) { showDashboardMessage(error.message, true); }
+});
+
+document.querySelector("#activate-research").addEventListener("click", async () => {
+  if (!activeResearchId || !confirm("Запустить исследование? После запуска структуру нельзя будет редактировать.")) return;
+  try {
+    const result = await api(`/api/researches/${activeResearchId}/activate`, { method: "POST", body: "{}" });
+    showDashboardMessage(result.research.status === "scheduled" ? "Исследование запланировано и начнётся в указанное время." : "Исследование запущено.");
+    researchEditor.hidden = true;
+    await loadAdminLists();
+  } catch (error) { showDashboardMessage(error.message, true); }
+});
+
+document.querySelector("#close-editor").addEventListener("click", () => { researchEditor.hidden = true; activeResearchId = null; });
