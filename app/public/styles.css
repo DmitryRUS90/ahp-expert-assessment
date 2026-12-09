@@ -42,7 +42,7 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .login-form input:focus { border-color: #83dcc7; }
 .login-form button { margin-top: 4px; padding: 12px; border: 0; border-radius: 9px; background: #7dd8c2; color: #102b32; font: inherit; font-weight: 700; cursor: pointer; }
 .dashboard { margin: 30px 0; }
-.dashboard[hidden], .admin-grid[hidden], .research-list-card[hidden], .auth-panel[hidden], .research-editor[hidden], .expert-home[hidden] { display: none; }
+.dashboard[hidden], .admin-grid[hidden], .research-list-card[hidden], .auth-panel[hidden], .research-editor[hidden], .expert-home[hidden], .assessment-panel[hidden] { display: none; }
 .dashboard-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding: 25px 0 10px; }
 .dashboard-heading h2 { margin: 0; font-size: 25px; }
 .dashboard-heading .eyebrow { margin-bottom: 10px; }
@@ -70,6 +70,17 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .editor-actions button { padding: 11px 14px; border: 0; border-radius: 9px; background: #7dd8c2; color: #102b32; font: inherit; font-weight: 700; cursor: pointer; }
 .editor-actions .secondary-button { border: 1px solid rgba(226, 236, 255, .2); background: transparent; color: #edf2fb; }
 .expert-home { margin: 18px 0; }
+.assessment-panel { margin-top: 20px; padding-top: 20px; border-top: 1px solid rgba(226, 236, 255, .13); }
+.assessment-questions { display: grid; gap: 12px; margin: 18px 0; }
+.question-card { display: grid; gap: 10px; padding: 16px; border-radius: 12px; background: rgba(16, 26, 45, .72); }
+.question-card h4 { margin: 0; font-size: 15px; font-weight: 600; }
+.question-context { margin: 0; color: #83dcc7; font-size: 12px; }
+.rating-control { display: grid; grid-template-columns: auto minmax(100px, 1fr) auto auto; align-items: center; gap: 12px; color: #b6c4d9; font-size: 12px; }
+.rating-control input { width: 100%; accent-color: #7dd8c2; }
+.rating-value { min-width: 24px; color: #edf2fb; text-align: center; font-size: 16px; font-weight: 700; }
+.pairwise-control { width: 100%; padding: 10px; border: 1px solid rgba(226, 236, 255, .2); border-radius: 9px; background: #101a2d; color: #edf2fb; font: inherit; }
+.assessment-actions { padding: 8px 0 2px; }
+.assessment-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .auth-message.error { color: #ff9a94; }
 .page-footer { display: flex; justify-content: space-between; gap: 16px; padding: 28px 0 36px; color: #8494ad; font-size: 12px; line-height: 1.5; }
 @media (max-width: 680px) {
