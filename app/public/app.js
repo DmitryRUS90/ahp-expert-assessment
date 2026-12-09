@@ -17,6 +17,9 @@ const structureForm = document.querySelector("#structure-form");
 const expertHome = document.querySelector("#expert-home");
 let activeWorkspaceId = null;
 let activeResearchId = null;
+let activeAssignmentId = null;
+let assessmentEditable = false;
+let saveTimer = null;
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { accept: "application/json", ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers } });
@@ -119,9 +122,91 @@ async function loadExpertAssignments() {
     const row = document.createElement("article"); row.className = "research-row";
     const title = document.createElement("strong"); title.textContent = assignment.title;
     const status = document.createElement("span"); status.textContent = `${assignment.assignment_status === "submitted" ? "Завершено" : "Ожидает оценивания"} · ${assignment.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"}`;
-    const deadline = document.createElement("p"); deadline.textContent = assignment.deadline_at ? `Срок: ${new Date(assignment.deadline_at).toLocaleString()}` : "Срок не задан";
-    row.append(title, status, deadline); list.append(row);
+    const deadlineValue = [assignment.deadline_at, assignment.closes_at].filter(Boolean).map((value) => Date.parse(value));
+    const closed = assignment.assignment_status !== "submitted" && (assignment.research_status === "closed" || assignment.research_status === "archived" || (deadlineValue.length && Math.min(...deadlineValue) <= Date.now()));
+    const notStarted = assignment.research_status === "draft" || (assignment.research_status === "scheduled" && assignment.opens_at && Date.parse(assignment.opens_at) > Date.now());
+    status.textContent = assignment.assignment_status === "submitted" ? "Анкета отправлена" : closed ? "Срок завершён · ответы доступны для просмотра" : notStarted ? "Ожидает начала оценивания" : "Ожидает оценивания";
+    const deadline = document.createElement("p"); deadline.textContent = assignment.deadline_at || assignment.closes_at ? `Срок: ${new Date(assignment.deadline_at || assignment.closes_at).toLocaleString()}` : "Срок не задан";
+    const open = document.createElement("button"); open.type = "button"; open.textContent = assignment.assignment_status === "submitted" || closed ? "Просмотреть ответы" : "Открыть анкету";
+    open.disabled = notStarted;
+    open.addEventListener("click", () => openAssessment(assignment.assignment_id));
+    row.append(title, status, deadline, open); list.append(row);
   }
+}
+
+async function openAssessment(assignmentId) {
+  try {
+    if (activeAssignmentId && activeAssignmentId !== assignmentId && saveTimer) {
+      clearTimeout(saveTimer); saveTimer = null;
+      await saveAssessmentDraft();
+    }
+    const data = await api(`/api/my/assignments/${assignmentId}`);
+    activeAssignmentId = assignmentId;
+    assessmentEditable = data.editable;
+    document.querySelector("#assessment-title").textContent = data.assignment.title;
+    const status = document.querySelector("#assessment-status");
+    status.classList.remove("error");
+    status.textContent = data.submitted ? "Анкета отправлена. Ответы доступны только для просмотра." : data.status === "closed" ? "Срок завершён. Можно просмотреть сохранённые ответы." : data.status === "scheduled" ? "Оценивание ещё не началось." : `Ответов: ${Object.keys(data.responses).length} из ${data.questions.length}. Изменения сохраняются в черновик.`;
+    const container = document.querySelector("#assessment-questions"); container.replaceChildren();
+    const saatyOptions = [[1/9,"Вторая значительно важнее — 1/9"],[1/8,"Промежуточное значение — 1/8"],[1/7,"Вторая очень важнее — 1/7"],[1/6,"Промежуточное значение — 1/6"],[1/5,"Вторая сильно важнее — 1/5"],[1/4,"Промежуточное значение — 1/4"],[1/3,"Вторая умеренно важнее — 1/3"],[1/2,"Промежуточное значение — 1/2"],[1,"Одинаковая важность — 1"],[2,"Первая умеренно важнее — 2"],[3,"Первая умеренно важнее — 3"],[4,"Промежуточное значение — 4"],[5,"Первая сильно важнее — 5"],[6,"Промежуточное значение — 6"],[7,"Первая очень важнее — 7"],[8,"Промежуточное значение — 8"],[9,"Первая значительно важнее — 9"]];
+    for (const [index, question] of data.questions.entries()) {
+      const card = document.createElement("article"); card.className = "question-card";
+      const context = document.createElement("p"); context.className = "question-context"; context.textContent = question.groupTitle;
+      const heading = document.createElement("h4"); heading.textContent = question.type === "rating" ? question.itemTitle : `${question.firstTitle}  ↔  ${question.secondTitle}`;
+      card.append(context, heading);
+      if (question.type === "rating") {
+        const wrapper = document.createElement("div"); wrapper.className = "rating-control";
+        const low = document.createElement("span"); low.textContent = "1 · не соответствует";
+        const slider = document.createElement("input"); slider.type = "range"; slider.min = "1"; slider.max = "7"; slider.step = "1"; slider.value = String(data.responses[question.key] ?? 1); slider.dataset.responseKey = question.key; slider.dataset.kind = "rating"; slider.dataset.answered = question.key in data.responses ? "1" : "0"; slider.disabled = !assessmentEditable;
+        const value = document.createElement("output"); value.className = "rating-value"; value.textContent = question.key in data.responses ? String(data.responses[question.key]) : "—";
+        slider.addEventListener("input", () => { slider.dataset.answered = "1"; value.textContent = slider.value; scheduleDraftSave(); });
+        const high = document.createElement("span"); high.textContent = "7 · полностью соответствует";
+        wrapper.append(low, slider, high, value); card.append(wrapper);
+      } else {
+        const select = document.createElement("select"); select.className = "pairwise-control"; select.dataset.responseKey = question.key; select.dataset.kind = "pairwise"; select.disabled = !assessmentEditable;
+        const prompt = document.createElement("option"); prompt.value = ""; prompt.textContent = "Выберите относительную важность"; select.append(prompt);
+        for (const [value, label] of saatyOptions) { const option = document.createElement("option"); option.value = String(value); option.textContent = label; select.append(option); }
+        if (question.key in data.responses) select.value = String(data.responses[question.key]);
+        select.addEventListener("change", scheduleDraftSave); card.append(select);
+      }
+      container.append(card);
+    }
+    document.querySelector("#save-assessment").hidden = !assessmentEditable;
+    document.querySelector("#submit-assessment").hidden = !assessmentEditable;
+    document.querySelector("#assessment-panel").hidden = false;
+    document.querySelector("#assessment-panel").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (error) { showDashboardMessage(error.message, true); }
+}
+
+function collectAssessmentResponses() {
+  const responses = {};
+  for (const control of document.querySelectorAll("[data-response-key]")) {
+    if (control.dataset.kind === "rating" && control.dataset.answered !== "1") continue;
+    if (control.dataset.kind === "pairwise" && !control.value) continue;
+    responses[control.dataset.responseKey] = control.dataset.kind === "rating" ? Number(control.value) : Number(control.value);
+  }
+  return responses;
+}
+
+async function saveAssessmentDraft() {
+  if (!assessmentEditable || !activeAssignmentId) return;
+  const button = document.querySelector("#save-assessment");
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/my/assignments/${activeAssignmentId}/save`, { method: "POST", body: JSON.stringify({ responses: collectAssessmentResponses() }) });
+    const status = document.querySelector("#assessment-status");
+    status.classList.remove("error"); status.textContent = `Черновик сохранён · ${Object.keys(collectAssessmentResponses()).length} ответов.`;
+    return result;
+  } catch (error) {
+    const status = document.querySelector("#assessment-status"); status.classList.add("error"); status.textContent = error.message;
+    throw error;
+  } finally { if (button) button.disabled = false; }
+}
+
+function scheduleDraftSave() {
+  if (!assessmentEditable) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { saveTimer = null; saveAssessmentDraft().catch(() => {}); }, 900);
 }
 
 async function loadAccount() {
@@ -273,3 +358,27 @@ document.querySelector("#activate-research").addEventListener("click", async () 
 });
 
 document.querySelector("#close-editor").addEventListener("click", () => { researchEditor.hidden = true; activeResearchId = null; });
+
+document.querySelector("#save-assessment").addEventListener("click", () => { saveAssessmentDraft().catch(() => {}); });
+document.querySelector("#submit-assessment").addEventListener("click", async () => {
+  if (!confirm("Отправить анкету? После отправки ответы нельзя будет изменить.")) return;
+  const button = document.querySelector("#submit-assessment"); button.disabled = true;
+  try {
+    clearTimeout(saveTimer); saveTimer = null;
+    await saveAssessmentDraft();
+    const result = await api(`/api/my/assignments/${activeAssignmentId}/submit`, { method: "POST", body: "{}" });
+    const status = document.querySelector("#assessment-status"); status.classList.remove("error"); status.textContent = `Анкета отправлена. Сохранено ответов: ${result.responseCount}.`;
+    assessmentEditable = false;
+    for (const control of document.querySelectorAll("#assessment-questions [data-response-key]")) control.disabled = true;
+    button.hidden = true; document.querySelector("#save-assessment").hidden = true;
+    await loadExpertAssignments();
+  } catch (error) {
+    const status = document.querySelector("#assessment-status"); status.classList.add("error"); status.textContent = error.message;
+  } finally { button.disabled = false; }
+});
+
+document.querySelector("#close-assessment").addEventListener("click", async () => {
+  clearTimeout(saveTimer); saveTimer = null;
+  if (assessmentEditable && activeAssignmentId) { try { await saveAssessmentDraft(); } catch { return; } }
+  document.querySelector("#assessment-panel").hidden = true; activeAssignmentId = null;
+});
