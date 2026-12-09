@@ -29,6 +29,20 @@
         </div>
       </section>
 
+      <section class="auth-panel" aria-labelledby="login-title">
+        <div>
+          <p class="eyebrow">Личный кабинет</p>
+          <h2 id="login-title">Вход для участников</h2>
+          <p class="auth-copy">Войдите, чтобы продолжить работу с исследованиями и оценками.</p>
+          <p id="auth-message" class="auth-message" role="status" aria-live="polite"></p>
+        </div>
+        <form id="login-form" class="login-form">
+          <label>Логин<input name="login" autocomplete="username" required minlength="3" maxlength="120" /></label>
+          <label>Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
+          <button type="submit">Войти</button>
+        </form>
+      </section>
+
       <section class="mode-grid" aria-label="Режимы оценивания">
         <article class="mode-card">
           <span class="mode-index">01</span>
@@ -52,4 +66,3 @@
     <script type="module" src="/app.js"></script>
   </body>
 </html>
-
