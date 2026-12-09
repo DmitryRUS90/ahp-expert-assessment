@@ -4,7 +4,7 @@
 **Версия:** 0.2  
 **Дата:** 9 декабря 2026 г.  
 **Связанный документ:** [ТЗ и спецификация MVP](ТЗ_и_спецификация_MVP_AHP.md)  
-**Статус:** проектное предложение; реализация не начата
+**Статус:** архитектурный baseline; базовая реализация начата
 
 ---
 
@@ -346,6 +346,3 @@ Cloudflare Queues и Worker consumer отвечают за расчёт итог
 - [Cloudflare Workers: Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/)
 - [Cloudflare Workers: Custom Domains](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
 - [Cloudflare Email Service](https://developers.cloudflare.com/email-service/)
-
-
-
