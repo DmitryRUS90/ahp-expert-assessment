@@ -111,6 +111,7 @@ async function currentUser(request: Request, env: Env): Promise<Record<string, u
 }
 
 function newId(): string { return crypto.randomUUID(); }
+function isLoopbackHost(hostname: string): boolean { return ["localhost", "127.0.0.1", "[::1]", "::1"].includes(hostname.toLowerCase()); }
 
 async function workspaceRole(env: Env, userId: string, workspaceId: string): Promise<string | null> {
   const row = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?")
@@ -131,9 +132,15 @@ export default {
       return json({ status: "ok", service: "ahp-expert-assessment", apiVersion: 1 });
     }
 
+    if (url.pathname === "/api/setup/status" && request.method === "GET") {
+      const state = await env.DB.prepare("SELECT consumed_at FROM bootstrap_state WHERE id = 1").first<{ consumed_at: string | null }>();
+      return json({ localSetupAvailable: isLoopbackHost(url.hostname) && !state?.consumed_at });
+    }
+
     if (url.pathname === "/api/setup/bootstrap" && request.method === "POST") {
-      if (!env.BOOTSTRAP_TOKEN) return json({ error: "Первичная настройка недоступна." }, 404);
-      if (request.headers.get("authorization") !== `Bearer ${env.BOOTSTRAP_TOKEN}`) return json({ error: "Доступ запрещён." }, 403);
+      const localSetup = isLoopbackHost(url.hostname);
+      if (!localSetup && !env.BOOTSTRAP_TOKEN) return json({ error: "Первичная настройка недоступна." }, 404);
+      if (!localSetup && request.headers.get("authorization") !== `Bearer ${env.BOOTSTRAP_TOKEN}`) return json({ error: "Доступ запрещён." }, 403);
       try {
         const body = await readJson(request, 8 * 1024) as Record<string, unknown>;
         if (!validLogin(body.login) || !validPassword(body.password) || typeof body.displayName !== "string" || body.displayName.trim().length < 1 || body.displayName.length > 120 || typeof body.workspaceName !== "string" || body.workspaceName.trim().length < 1 || body.workspaceName.length > 120) {
