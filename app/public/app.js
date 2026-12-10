@@ -17,9 +17,11 @@ const structureForm = document.querySelector("#structure-form");
 const expertHome = document.querySelector("#expert-home");
 let activeWorkspaceId = null;
 let activeResearchId = null;
+let activeResearchPresentation = "text";
 let activeAssignmentId = null;
 let assessmentEditable = false;
 let saveTimer = null;
+let alternativeDrafts = [];
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { accept: "application/json", ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers } });
@@ -67,7 +69,7 @@ async function loadAdminLists() {
   for (const item of research.researches) {
     const row = document.createElement("article"); row.className = "research-row";
     const name = document.createElement("strong"); name.textContent = item.title;
-    const meta = document.createElement("span"); meta.textContent = `${item.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"} · черновик · экспертов: ${item.expert_count}`;
+    const meta = document.createElement("span"); meta.textContent = `${item.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"} · ${item.alternative_presentation === "image" ? "изображения" : "подписи"} · черновик · экспертов: ${item.expert_count}`;
     const objective = document.createElement("p"); objective.textContent = item.objective || "Цель не указана";
     row.append(name, meta, objective);
     if (item.status === "draft") {
@@ -83,19 +85,60 @@ async function openResearchEditor(researchId, title) {
   try {
     const data = await api(`/api/researches/${researchId}`);
     activeResearchId = researchId;
+    activeResearchPresentation = data.research.alternative_presentation ?? "text";
     researchEditor.hidden = false;
     document.querySelector("#editor-title").textContent = title;
     const goal = data.nodes.find((node) => node.node_type === "goal");
     structureForm.elements.goal.value = goal?.title ?? title;
+    structureForm.elements.presentation.value = activeResearchPresentation;
     const criteria = data.nodes.filter((node) => node.node_type === "criterion").sort((a, b) => a.position - b.position);
     structureForm.elements.criteria.value = criteria.map((criterion) => {
       const subs = data.nodes.filter((node) => node.node_type === "subcriterion" && node.parent_id === criterion.id).sort((a, b) => a.position - b.position);
       return [criterion.title, ...subs.map((sub) => `  ${sub.title}`)].join("\n");
     }).join("\n");
-    const alternatives = [...new Set(data.nodes.filter((node) => node.node_type === "alternative").map((node) => node.title))];
-    structureForm.elements.alternatives.value = alternatives.join("\n");
+    alternativeDrafts = (data.alternatives ?? []).map((item) => ({ id: item.id, title: item.title, hasImage: Boolean(item.has_image), imageUrl: item.imageUrl, file: null }));
+    if (!alternativeDrafts.length) {
+      const byId = new Map();
+      for (const node of data.nodes.filter((item) => item.node_type === "alternative")) if (!byId.has(node.alternative_id)) byId.set(node.alternative_id, { id: node.alternative_id, title: node.title, hasImage: false, imageUrl: null, file: null });
+      alternativeDrafts = [...byId.values()];
+    }
+    document.querySelector("#alternative-count").value = String(Math.max(2, alternativeDrafts.length));
+    while (alternativeDrafts.length < 2) alternativeDrafts.push({ id: null, title: `Объект ${alternativeDrafts.length + 1}`, hasImage: false, imageUrl: null, file: null });
+    renderAlternativeDrafts();
     researchEditor.scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (error) { showDashboardMessage(error.message, true); }
+}
+
+function renderAlternativeDrafts() {
+  const container = document.querySelector("#alternative-items");
+  container.replaceChildren();
+  const imageCount = alternativeDrafts.filter((item) => item.file || item.hasImage).length;
+  document.querySelector("#alternative-image-summary").textContent = activeResearchPresentation === "image"
+    ? `Изображения выбраны или загружены: ${imageCount} из ${alternativeDrafts.length}. Для запуска потребуется изображение у каждого объекта.`
+    : "В текстовом режиме изображения не показываются экспертам.";
+  alternativeDrafts.forEach((item, index) => {
+    const row = document.createElement("div"); row.className = `alternative-item${activeResearchPresentation === "text" ? " text-only" : ""}`;
+    const titleLabel = document.createElement("label"); titleLabel.textContent = `Объект ${index + 1} · подпись`;
+    const titleInput = document.createElement("input"); titleInput.type = "text"; titleInput.required = true; titleInput.maxLength = 180; titleInput.value = item.title ?? `Объект ${index + 1}`;
+    titleInput.addEventListener("input", () => { item.title = titleInput.value; }); titleLabel.append(titleInput);
+    row.append(titleLabel);
+    if (activeResearchPresentation === "image") {
+      const uploadLabel = document.createElement("label"); uploadLabel.textContent = "Изображение (JPEG, PNG, WebP; до 5 МБ)";
+      const fileInput = document.createElement("input"); fileInput.type = "file"; fileInput.accept = "image/jpeg,image/png,image/webp";
+      fileInput.addEventListener("change", () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        if (file.size > 5 * 1024 * 1024) { showDashboardMessage("Размер одного изображения не должен превышать 5 МБ.", true); fileInput.value = ""; return; }
+        item.file = file; item.previewUrl = URL.createObjectURL(file); renderAlternativeDrafts();
+      }); uploadLabel.append(fileInput);
+      const preview = item.previewUrl || (item.hasImage && item.imageUrl);
+      const visual = preview ? document.createElement("img") : document.createElement("div");
+      if (preview) { visual.className = "alternative-preview"; visual.src = preview; visual.alt = item.title || `Объект ${index + 1}`; }
+      else { visual.className = "alternative-placeholder"; visual.textContent = "Изображение не загружено"; }
+      row.append(uploadLabel, visual);
+    }
+    container.append(row);
+  });
 }
 
 function parseCriteriaTree(text) {
@@ -155,6 +198,7 @@ async function openAssessment(assignmentId) {
       const heading = document.createElement("h4"); heading.textContent = question.type === "rating" ? question.itemTitle : `${question.firstTitle}  ↔  ${question.secondTitle}`;
       card.append(context, heading);
       if (question.type === "rating") {
+        if (question.itemImageUrl) { const image = document.createElement("img"); image.className = "question-image"; image.src = question.itemImageUrl; image.alt = question.itemTitle; image.loading = "lazy"; card.append(image); }
         const wrapper = document.createElement("div"); wrapper.className = "rating-control";
         const low = document.createElement("span"); low.textContent = "1 · не соответствует";
         const slider = document.createElement("input"); slider.type = "range"; slider.min = "1"; slider.max = "7"; slider.step = "1"; slider.value = String(data.responses[question.key] ?? 1); slider.dataset.responseKey = question.key; slider.dataset.kind = "rating"; slider.dataset.answered = question.key in data.responses ? "1" : "0"; slider.disabled = !assessmentEditable;
@@ -163,6 +207,17 @@ async function openAssessment(assignmentId) {
         const high = document.createElement("span"); high.textContent = "7 · полностью соответствует";
         wrapper.append(low, slider, high, value); card.append(wrapper);
       } else {
+        if (question.firstImageUrl || question.secondImageUrl) {
+          const pair = document.createElement("div"); pair.className = "comparison-images";
+          for (const [label, source] of [[question.firstTitle, question.firstImageUrl], [question.secondTitle, question.secondImageUrl]]) {
+            const figure = document.createElement("figure"); figure.className = "comparison-image";
+            const caption = document.createElement("figcaption"); caption.textContent = label;
+            if (source) { const image = document.createElement("img"); image.src = source; image.alt = label; image.loading = "lazy"; figure.append(image); }
+            else { const placeholder = document.createElement("div"); placeholder.className = "alternative-placeholder"; placeholder.textContent = "Изображение отсутствует"; figure.append(placeholder); }
+            figure.append(caption); pair.append(figure);
+          }
+          card.append(pair);
+        }
         const select = document.createElement("select"); select.className = "pairwise-control"; select.dataset.responseKey = question.key; select.dataset.kind = "pairwise"; select.disabled = !assessmentEditable;
         const prompt = document.createElement("option"); prompt.value = ""; prompt.textContent = "Выберите относительную важность"; select.append(prompt);
         for (const [value, label] of saatyOptions) { const option = document.createElement("option"); option.value = String(value); option.textContent = label; select.append(option); }
@@ -302,7 +357,7 @@ researchForm.addEventListener("submit", async (event) => {
   const form = new FormData(researchForm);
   const iso = (value) => value ? new Date(value).toISOString() : null;
   try {
-    await api(`/api/workspaces/${activeWorkspaceId}/researches`, { method: "POST", body: JSON.stringify({ title: form.get("title"), objective: form.get("objective"), method: form.get("method"), timezone: form.get("timezone"), opensAt: iso(form.get("opensAt")), closesAt: iso(form.get("closesAt")), expertIds: form.getAll("expertIds") }) });
+    await api(`/api/workspaces/${activeWorkspaceId}/researches`, { method: "POST", body: JSON.stringify({ title: form.get("title"), objective: form.get("objective"), method: form.get("method"), presentation: form.get("presentation"), timezone: form.get("timezone"), opensAt: iso(form.get("opensAt")), closesAt: iso(form.get("closesAt")), expertIds: form.getAll("expertIds") }) });
     researchForm.reset();
     document.querySelector("input[name=timezone]").value = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     showDashboardMessage("Черновик исследования создан.");
@@ -341,10 +396,38 @@ structureForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     const criteria = parseCriteriaTree(structureForm.elements.criteria.value);
-    const alternatives = structureForm.elements.alternatives.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
-    const result = await api(`/api/researches/${activeResearchId}`, { method: "PUT", body: JSON.stringify({ goal: structureForm.elements.goal.value, criteria, alternatives }) });
-    showDashboardMessage(`Структура сохранена: ${result.criteria} критериев, ${result.leafCriteria} конечных критериев, ${result.alternatives} альтернатив.`);
+    const alternatives = alternativeDrafts.map((item) => ({ ...(item.id ? { id: item.id } : {}), title: String(item.title ?? "").trim() }));
+    const result = await api(`/api/researches/${activeResearchId}`, { method: "PUT", body: JSON.stringify({ goal: structureForm.elements.goal.value, presentation: activeResearchPresentation, criteria, alternatives }) });
+    alternativeDrafts = result.alternatives.map((saved, index) => ({ ...alternativeDrafts[index], id: saved.id, title: saved.title, hasImage: saved.hasImage, imageUrl: saved.imageUrl }));
+    renderAlternativeDrafts();
+    let uploading = 0;
+    const uploadTotal = alternativeDrafts.filter((item) => item.file && activeResearchPresentation === "image").length;
+    for (const item of alternativeDrafts) {
+      if (!item.file || activeResearchPresentation !== "image") continue;
+      uploading++;
+      showDashboardMessage(`Загружаю изображения: ${uploading} из ${uploadTotal}…`);
+      const form = new FormData(); form.append("image", item.file, item.file.name);
+      const response = await fetch(`/api/researches/${activeResearchId}/alternatives/${item.id}/image`, { method: "POST", credentials: "same-origin", body: form, headers: { accept: "application/json" } });
+      const uploaded = await response.json();
+      if (!response.ok) throw new Error(uploaded.error || "Не удалось загрузить изображение.");
+      item.file = null; item.previewUrl = null; item.hasImage = true; item.imageUrl = uploaded.imageUrl;
+    }
+    renderAlternativeDrafts();
+    showDashboardMessage(`Сохранено: ${result.criteria} критериев, ${result.leafCriteria} конечных критериев и ${result.alternatives.length} объектов.`);
   } catch (error) { showDashboardMessage(error.message, true); }
+});
+
+document.querySelector("#alternative-count").addEventListener("input", (event) => {
+  const parsed = Number.parseInt(event.currentTarget.value, 10);
+  if (!Number.isInteger(parsed) || parsed < 2 || parsed > 200) return;
+  while (alternativeDrafts.length < parsed) alternativeDrafts.push({ id: null, title: `Объект ${alternativeDrafts.length + 1}`, hasImage: false, imageUrl: null, file: null });
+  alternativeDrafts.length = parsed;
+  renderAlternativeDrafts();
+});
+
+structureForm.elements.presentation.addEventListener("change", (event) => {
+  activeResearchPresentation = event.currentTarget.value;
+  renderAlternativeDrafts();
 });
 
 document.querySelector("#activate-research").addEventListener("click", async () => {
