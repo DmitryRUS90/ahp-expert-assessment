@@ -76,6 +76,7 @@
               <label>Название<input name="title" required maxlength="200" /></label>
               <label>Цель<textarea name="objective" rows="3" maxlength="4000" required></textarea></label>
               <label>Метод оценивания<select name="method"><option value="rating_1_7">Рейтинговая шкала 1–7</option><option value="pairwise">Попарные сравнения AHP</option></select></label>
+              <label>Как показывать сравниваемые объекты<select name="presentation"><option value="image">Изображения</option><option value="text">Только подписи объектов</option></select></label>
               <label>Назначить экспертов<select id="research-experts" name="expertIds" multiple size="4"></select></label>
               <label>Часовой пояс<input name="timezone" required maxlength="80" /></label>
               <label>Открыть оценивание<input name="opensAt" type="datetime-local" /></label>
@@ -97,10 +98,13 @@
           <div class="editor-heading"><div><p class="eyebrow">Черновик</p><h3 id="editor-title">Структура исследования</h3></div><button id="close-editor" class="secondary-button" type="button">Закрыть</button></div>
           <form id="structure-form" class="stack-form">
             <label>Цель исследования<input name="goal" required maxlength="180" /></label>
+            <label>Представление сравниваемых объектов<select name="presentation"><option value="image">Изображения</option><option value="text">Только подписи объектов</option></select></label>
             <label>Критерии<textarea name="criteria" rows="8" required placeholder="Критерий 1&#10;  Подкритерий 1.1&#10;  Подкритерий 1.2&#10;Критерий 2"></textarea></label>
             <p class="card-help">Каждая строка без отступа — критерий. Строки с отступом в два пробела — его подкритерии. Если подкритериев нет, критерий сам становится конечным. Уровень вложенности — один.</p>
-            <label>Альтернативы<textarea name="alternatives" rows="6" required placeholder="Вариант 1&#10;Вариант 2"></textarea></label>
-            <p class="card-help">Один и тот же список альтернатив будет оцениваться по каждому конечному критерию.</p>
+            <label>Количество сравниваемых объектов<input id="alternative-count" type="number" min="2" max="200" step="1" value="2" required /></label>
+            <div id="alternative-items" class="alternative-items"></div>
+            <p id="alternative-image-summary" class="card-help"></p>
+            <p class="card-help">Для каждого объекта укажите подпись и загрузите изображение JPEG, PNG или WebP размером до 5 МБ. Один и тот же набор изображений будет показан по каждому конечному критерию.</p>
             <div class="editor-actions"><button type="submit">Сохранить структуру</button><button id="activate-research" class="secondary-button" type="button">Запустить оценивание</button></div>
           </form>
         </section>
