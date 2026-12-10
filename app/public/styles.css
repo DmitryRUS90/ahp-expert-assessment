@@ -70,6 +70,13 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .editor-actions button { padding: 11px 14px; border: 0; border-radius: 9px; background: #7dd8c2; color: #102b32; font: inherit; font-weight: 700; cursor: pointer; }
 .editor-actions .secondary-button { border: 1px solid rgba(226, 236, 255, .2); background: transparent; color: #edf2fb; }
 .expert-home { margin: 18px 0; }
+.alternative-items { display: grid; gap: 12px; }
+.alternative-item { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(220px, 1fr) minmax(120px, 180px); gap: 12px; align-items: end; padding: 14px; border-radius: 12px; background: rgba(16, 26, 45, .72); }
+.alternative-item.text-only { grid-template-columns: 1fr; }
+.alternative-item label { display: grid; gap: 6px; color: #b6c4d9; font-size: 12px; }
+.alternative-item input { width: 100%; padding: 9px; border: 1px solid rgba(226, 236, 255, .2); border-radius: 8px; background: #101a2d; color: #edf2fb; font: inherit; }
+.alternative-preview { width: 100%; height: 110px; object-fit: contain; border-radius: 8px; background: rgba(255,255,255,.04); }
+.alternative-placeholder { display: grid; place-items: center; height: 110px; border: 1px dashed rgba(226, 236, 255, .18); border-radius: 8px; color: #8494ad; font-size: 12px; text-align: center; }
 .assessment-panel { margin-top: 20px; padding-top: 20px; border-top: 1px solid rgba(226, 236, 255, .13); }
 .assessment-questions { display: grid; gap: 12px; margin: 18px 0; }
 .question-card { display: grid; gap: 10px; padding: 16px; border-radius: 12px; background: rgba(16, 26, 45, .72); }
@@ -79,6 +86,11 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .rating-control input { width: 100%; accent-color: #7dd8c2; }
 .rating-value { min-width: 24px; color: #edf2fb; text-align: center; font-size: 16px; font-weight: 700; }
 .pairwise-control { width: 100%; padding: 10px; border: 1px solid rgba(226, 236, 255, .2); border-radius: 9px; background: #101a2d; color: #edf2fb; font: inherit; }
+.question-image { display: block; width: min(100%, 560px); max-height: 420px; object-fit: contain; margin: 0 auto; border-radius: 10px; background: rgba(255,255,255,.04); }
+.comparison-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.comparison-image { display: grid; gap: 7px; margin: 0; min-width: 0; }
+.comparison-image img { width: 100%; height: 300px; object-fit: contain; border-radius: 10px; background: rgba(255,255,255,.04); }
+.comparison-image figcaption { color: #b6c4d9; font-size: 13px; }
 .assessment-actions { padding: 8px 0 2px; }
 .assessment-actions button:disabled { opacity: .5; cursor: not-allowed; }
 .auth-message.error { color: #ff9a94; }
@@ -93,6 +105,9 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
   .mode-card { min-height: 208px; }
   .auth-panel { grid-template-columns: 1fr; gap: 16px; padding: 22px; }
   .admin-grid { grid-template-columns: 1fr; }
+  .alternative-item { grid-template-columns: 1fr; }
+  .comparison-images { grid-template-columns: 1fr; }
+  .comparison-image img { height: min(70vw, 320px); }
   .dashboard-heading { align-items: flex-start; }
   .page-footer { flex-direction: column; padding-top: 22px; }
 }
