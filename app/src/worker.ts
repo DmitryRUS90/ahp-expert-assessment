@@ -16,9 +16,21 @@ interface D1Database {
   batch<T = D1Result>(statements: D1Statement[]): Promise<T[]>;
 }
 
+interface R2ObjectBody {
+  body: ReadableStream;
+  httpMetadata?: { contentType?: string };
+  writeHttpMetadata(headers: Headers): void;
+}
+interface R2Bucket {
+  put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream | Blob, options?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }): Promise<unknown>;
+  get(key: string): Promise<R2ObjectBody | null>;
+  delete(key: string): Promise<void>;
+}
+
 interface Env {
   ASSETS: AssetsBinding;
   DB: D1Database;
+  IMAGES: R2Bucket;
   BOOTSTRAP_TOKEN?: string;
 }
 
@@ -113,6 +125,18 @@ async function currentUser(request: Request, env: Env): Promise<Record<string, u
 function newId(): string { return crypto.randomUUID(); }
 function isLoopbackHost(hostname: string): boolean { return ["localhost", "127.0.0.1", "[::1]", "::1"].includes(hostname.toLowerCase()); }
 
+function safeImageExtension(type: string, bytes: Uint8Array): "jpg" | "png" | "webp" | null {
+  if (type === "image/jpeg" && bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpg";
+  if (type === "image/png" && bytes.length >= 8 && [137,80,78,71,13,10,26,10].every((v, i) => bytes[i] === v)) return "png";
+  if (type === "image/webp" && bytes.length >= 12 && String.fromCharCode(...bytes.slice(0,4)) === "RIFF" && String.fromCharCode(...bytes.slice(8,12)) === "WEBP") return "webp";
+  return null;
+}
+
+async function sha256Base64(bytes: Uint8Array): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return btoa(String.fromCharCode(...hash));
+}
+
 async function workspaceRole(env: Env, userId: string, workspaceId: string): Promise<string | null> {
   const row = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?")
     .bind(userId, workspaceId).first<{ role: string }>();
@@ -124,10 +148,11 @@ function auditStatement(env: Env, workspaceId: string, actorId: string, action: 
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(newId(), workspaceId, actorId, action, objectType, objectId, JSON.stringify(details), now);
 }
 
-interface HierarchyNode { id: string; parent_id: string | null; node_type: string; position: number; title: string }
-interface EvaluationQuestion { key: string; type: "rating" | "pairwise"; groupTitle: string; itemTitle?: string; firstTitle?: string; secondTitle?: string }
+interface HierarchyNode { id: string; parent_id: string | null; node_type: string; position: number; title: string; alternative_id?: string | null }
+interface EvaluationQuestion { key: string; type: "rating" | "pairwise"; groupTitle: string; itemTitle?: string; itemImageUrl?: string; firstTitle?: string; secondTitle?: string; firstImageUrl?: string; secondImageUrl?: string }
 
-function evaluationQuestions(nodes: HierarchyNode[], method: string): EvaluationQuestion[] {
+function evaluationQuestions(nodes: HierarchyNode[], method: string, researchId = "", presentation = "text"): EvaluationQuestion[] {
+  const imageUrl = (node: HierarchyNode) => presentation === "image" && node.alternative_id ? `/api/researches/${researchId}/alternatives/${node.alternative_id}/image` : undefined;
   const childrenOf = (parentId: string) => nodes.filter((node) => node.parent_id === parentId).sort((a, b) => a.position - b.position);
   const goal = nodes.find((node) => node.node_type === "goal" && node.parent_id === null);
   if (!goal) return [];
@@ -135,7 +160,7 @@ function evaluationQuestions(nodes: HierarchyNode[], method: string): Evaluation
   const questions: EvaluationQuestion[] = [];
   const compareGroup = (parent: HierarchyNode, items: HierarchyNode[]) => {
     for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
-      questions.push({ key: `pairwise:${parent.id}:${items[i].id}:${items[j].id}`, type: "pairwise", groupTitle: parent.title, firstTitle: items[i].title, secondTitle: items[j].title });
+      questions.push({ key: `pairwise:${parent.id}:${items[i].id}:${items[j].id}`, type: "pairwise", groupTitle: parent.title, firstTitle: items[i].title, secondTitle: items[j].title, firstImageUrl: imageUrl(items[i]), secondImageUrl: imageUrl(items[j]) });
     }
   };
   compareGroup(goal, topCriteria);
@@ -146,7 +171,7 @@ function evaluationQuestions(nodes: HierarchyNode[], method: string): Evaluation
     for (const leaf of leaves) {
       const alternatives = childrenOf(leaf.id).filter((node) => node.node_type === "alternative");
       if (method === "rating_1_7") {
-        for (const alternative of alternatives) questions.push({ key: `rating:${leaf.id}:${alternative.id}`, type: "rating", groupTitle: leaf.title, itemTitle: alternative.title });
+        for (const alternative of alternatives) questions.push({ key: `rating:${leaf.id}:${alternative.id}`, type: "rating", groupTitle: leaf.title, itemTitle: alternative.title, itemImageUrl: imageUrl(alternative) });
       } else compareGroup(leaf, alternatives);
     }
   }
@@ -299,7 +324,7 @@ export default {
         }
         if (resource === "researches" && request.method === "GET") {
           const researches = await env.DB.prepare(`SELECT r.id, r.title, r.objective, r.timezone, r.opens_at, r.closes_at, r.status, r.updated_at,
-              v.id AS version_id, v.version_number, v.alternative_method,
+              v.id AS version_id, v.version_number, v.alternative_method, v.alternative_presentation,
               (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id) AS expert_count
             FROM researches r LEFT JOIN research_versions v ON v.research_id = r.id
               AND v.version_number = (SELECT MAX(v2.version_number) FROM research_versions v2 WHERE v2.research_id = r.id)
@@ -312,10 +337,11 @@ export default {
           const objective = typeof body.objective === "string" ? body.objective.trim() : "";
           const timezone = typeof body.timezone === "string" ? body.timezone.trim() : "";
           const method = body.method;
+          const presentation = body.presentation === undefined ? "text" : body.presentation;
           const expertIds = body.expertIds === undefined ? [] : body.expertIds;
           const opensAt = body.opensAt == null || body.opensAt === "" ? null : Date.parse(String(body.opensAt));
           const closesAt = body.closesAt == null || body.closesAt === "" ? null : Date.parse(String(body.closesAt));
-          if (!title || title.length > 200 || !objective || objective.length > 4000 || !timezone || timezone.length > 80 || !["pairwise", "rating_1_7"].includes(String(method)) || !Array.isArray(expertIds) || expertIds.length > 500 || expertIds.some((id) => typeof id !== "string") || new Set(expertIds).size !== expertIds.length || (opensAt !== null && !Number.isFinite(opensAt)) || (closesAt !== null && !Number.isFinite(closesAt)) || (opensAt !== null && closesAt !== null && closesAt <= opensAt)) {
+          if (!title || title.length > 200 || !objective || objective.length > 4000 || !timezone || timezone.length > 80 || !["pairwise", "rating_1_7"].includes(String(method)) || !["text", "image"].includes(String(presentation)) || !Array.isArray(expertIds) || expertIds.length > 500 || expertIds.some((id) => typeof id !== "string") || new Set(expertIds).size !== expertIds.length || (opensAt !== null && !Number.isFinite(opensAt)) || (closesAt !== null && !Number.isFinite(closesAt)) || (opensAt !== null && closesAt !== null && closesAt <= opensAt)) {
             return json({ error: "Проверьте название, цель, часовой пояс, метод и сроки исследования." }, 422);
           }
           try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { return json({ error: "Указан неизвестный часовой пояс." }, 422); }
@@ -330,9 +356,9 @@ export default {
             env.DB.prepare(`INSERT INTO researches (id, workspace_id, created_by, title, objective, timezone, opens_at, closes_at, status, created_at, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?)`)
               .bind(researchId, workspaceId, user.id, title, objective, timezone, openIso, closeIso, now, now),
-            env.DB.prepare(`INSERT INTO research_versions (id, research_id, version_number, alternative_method, algorithm_version, ri_table_version, definition_json, created_by, created_at)
-              VALUES (?, ?, 1, ?, 'ahp-mvp-v1', 'saaty-mvp-v1', '{}', ?, ?)`)
-              .bind(versionId, researchId, method, user.id, now),
+            env.DB.prepare(`INSERT INTO research_versions (id, research_id, version_number, alternative_method, algorithm_version, ri_table_version, definition_json, created_by, created_at, alternative_presentation)
+              VALUES (?, ?, 1, ?, 'ahp-mvp-v1', 'saaty-mvp-v1', '{}', ?, ?, ?)`)
+              .bind(versionId, researchId, method, user.id, now, presentation),
             env.DB.prepare("INSERT INTO publication_states (research_id, state) VALUES (?, 'waiting')").bind(researchId),
             auditStatement(env, workspaceId, String(user.id), "research.created", "research", researchId, { method }, now),
           ];
@@ -342,7 +368,7 @@ export default {
               .bind(newId(), researchId, versionId, expertId, now, closeIso));
           }
           await env.DB.batch(statements);
-          return json({ research: { id: researchId, versionId, title, objective, timezone, opensAt: openIso, closesAt: closeIso, method, status: "draft", version: 1 } }, 201);
+          return json({ research: { id: researchId, versionId, title, objective, timezone, opensAt: openIso, closesAt: closeIso, method, presentation, status: "draft", version: 1 } }, 201);
         }
       } catch (error) {
         if (error instanceof AHPValidationError) return json({ error: error.message }, 422);
@@ -370,16 +396,16 @@ export default {
       const [, assignmentId, action] = myAssignmentRoute;
       const assignment = await env.DB.prepare(`SELECT a.id, a.expert_id, a.status AS assignment_status, a.deadline_at,
           r.id AS research_id, r.title, r.objective, r.status AS research_status, r.opens_at, r.closes_at,
-          r.timezone, r.workspace_id, v.id AS version_id, v.alternative_method
+          r.timezone, r.workspace_id, v.id AS version_id, v.alternative_method, v.alternative_presentation
         FROM expert_assignments a JOIN researches r ON r.id = a.research_id
         JOIN research_versions v ON v.id = a.research_version_id
         WHERE a.id = ? AND a.expert_id = ?`).bind(assignmentId, user.id).first<Record<string, unknown>>();
       if (!assignment) return json({ error: "Назначенное исследование не найдено." }, 404);
       const window = evaluationWindow(assignment);
-      const nodesResult = await env.DB.prepare(`SELECT id, parent_id, node_type, position, title FROM hierarchy_nodes
+      const nodesResult = await env.DB.prepare(`SELECT id, parent_id, node_type, position, title, alternative_id FROM hierarchy_nodes
         WHERE research_version_id = ? ORDER BY position`).bind(assignment.version_id).all<HierarchyNode>();
       const nodes = nodesResult.results ?? [];
-      const questions = evaluationQuestions(nodes, String(assignment.alternative_method));
+      const questions = evaluationQuestions(nodes, String(assignment.alternative_method), String(assignment.research_id), String(assignment.alternative_presentation));
       const existingSession = await env.DB.prepare(`SELECT id, status, last_saved_at, submitted_at FROM evaluation_sessions
         WHERE assignment_id = ? ORDER BY attempt_number DESC LIMIT 1`).bind(assignmentId).first<{ id: string; status: string; last_saved_at: string | null; submitted_at: string | null }>();
 
@@ -475,12 +501,63 @@ export default {
       }
     }
 
+    const imageRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})\/alternatives\/([0-9a-f-]{32,36})\/image$/i);
+    if (imageRoute && ["GET", "POST"].includes(request.method)) {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      if (!env.IMAGES) return json({ error: "Хранилище изображений не настроено." }, 503);
+      const [, researchId, alternativeId] = imageRoute;
+      const media = await env.DB.prepare(`SELECT r.workspace_id, r.status AS research_status, v.id AS version_id,
+          a.title, a.image_object_key, a.image_content_type, a.image_size
+        FROM researches r JOIN research_versions v ON v.research_id = r.id
+          AND v.version_number = (SELECT MAX(v2.version_number) FROM research_versions v2 WHERE v2.research_id = r.id)
+        JOIN research_alternatives a ON a.research_version_id = v.id
+        WHERE r.id = ? AND a.id = ?`).bind(researchId, alternativeId).first<Record<string, unknown>>();
+      if (!media) return json({ error: "Изображение не найдено." }, 404);
+      const role = await workspaceRole(env, String(user.id), String(media.workspace_id));
+      if (request.method === "POST") {
+        if (role !== "admin") return json({ error: "Недостаточно прав." }, role ? 403 : 404);
+        if (media.research_status !== "draft") return json({ error: "Изображение можно менять только в черновике." }, 409);
+        const contentLength = Number(request.headers.get("content-length") ?? 0);
+        if (contentLength > 5 * 1024 * 1024 + 128 * 1024) return json({ error: "Размер файла превышает 5 МБ." }, 413);
+        try {
+          const form = await request.formData();
+          const file = form.get("image");
+          if (!(file instanceof File) || file.size < 1 || file.size > 5 * 1024 * 1024) return json({ error: "Загрузите изображение размером не более 5 МБ." }, 422);
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const extension = safeImageExtension(file.type, bytes);
+          if (!extension) return json({ error: "Поддерживаются только корректные изображения JPEG, PNG и WebP." }, 422);
+          const key = `research/${researchId}/alternatives/${alternativeId}/image`;
+          await env.IMAGES.put(key, bytes, { httpMetadata: { contentType: file.type }, customMetadata: { researchId, alternativeId } });
+          const now = new Date().toISOString();
+          await env.DB.batch([
+            env.DB.prepare(`UPDATE research_alternatives SET image_object_key = ?, image_content_type = ?, image_size = ?, image_sha256 = ?, updated_at = ? WHERE id = ? AND research_version_id = ?`)
+              .bind(key, file.type, bytes.byteLength, await sha256Base64(bytes), now, alternativeId, media.version_id),
+            auditStatement(env, String(media.workspace_id), String(user.id), "alternative.image_uploaded", "alternative", alternativeId, { contentType: file.type, size: bytes.byteLength }, now),
+          ]);
+          return json({ status: "uploaded", imageUrl: url.pathname, contentType: file.type, size: bytes.byteLength });
+        } catch { return json({ error: "Не удалось загрузить изображение." }, 500); }
+      }
+      const isAssignedExpert = await env.DB.prepare("SELECT 1 AS allowed FROM expert_assignments WHERE research_id = ? AND research_version_id = ? AND expert_id = ? LIMIT 1")
+        .bind(researchId, media.version_id, user.id).first();
+      if (role !== "admin" && (!isAssignedExpert || ["draft", "archived"].includes(String(media.research_status)))) return json({ error: "Изображение не найдено." }, 404);
+      if (!media.image_object_key) return json({ error: "Для этого объекта изображение ещё не загружено." }, 404);
+      try {
+        const object = await env.IMAGES.get(String(media.image_object_key));
+        if (!object) return json({ error: "Файл изображения не найден." }, 404);
+        const headers = new Headers({ "cache-control": "private, no-store", "x-content-type-options": "nosniff", "content-disposition": "inline" });
+        object.writeHttpMetadata(headers);
+        headers.set("content-type", String(media.image_content_type ?? object.httpMetadata?.contentType ?? "application/octet-stream"));
+        return new Response(object.body, { headers });
+      } catch { return json({ error: "Не удалось получить изображение." }, 500); }
+    }
+
     const researchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})(?:\/(activate))?$/i);
     if (researchRoute && ["GET", "PUT", "POST"].includes(request.method)) {
       const user = await currentUser(request, env);
       if (!user) return json({ error: "Требуется вход." }, 401);
       const [, researchId, action] = researchRoute;
-      const research = await env.DB.prepare(`SELECT r.*, v.id AS version_id, v.version_number, v.alternative_method, v.definition_json
+      const research = await env.DB.prepare(`SELECT r.*, v.id AS version_id, v.version_number, v.alternative_method, v.alternative_presentation, v.definition_json
         FROM researches r JOIN research_versions v ON v.research_id = r.id
         WHERE r.id = ? ORDER BY v.version_number DESC LIMIT 1`).bind(researchId).first<Record<string, unknown>>();
       if (!research) return json({ error: "Исследование не найдено." }, 404);
@@ -488,13 +565,15 @@ export default {
       if (role !== "admin") return json({ error: role ? "Недостаточно прав." : "Исследование не найдено." }, role ? 403 : 404);
       const versionId = String(research.version_id);
       if (request.method === "GET") {
-        const [nodes, assignments] = await Promise.all([
-          env.DB.prepare(`SELECT id, parent_id, node_type, position, title, description FROM hierarchy_nodes
+        const [nodes, assignments, alternatives] = await Promise.all([
+          env.DB.prepare(`SELECT id, parent_id, node_type, position, title, description, alternative_id FROM hierarchy_nodes
             WHERE research_version_id = ? ORDER BY node_type, parent_id, position`).bind(versionId).all(),
           env.DB.prepare(`SELECT a.id, a.status, a.deadline_at, u.login, u.display_name FROM expert_assignments a
             JOIN user_accounts u ON u.id = a.expert_id WHERE a.research_id = ? ORDER BY u.display_name COLLATE NOCASE`).bind(researchId).all(),
+          env.DB.prepare(`SELECT id, position, title, image_object_key IS NOT NULL AS has_image, image_content_type, image_size
+            FROM research_alternatives WHERE research_version_id = ? ORDER BY position`).bind(versionId).all(),
         ]);
-        return json({ research, nodes: nodes.results ?? [], assignments: assignments.results ?? [] });
+        return json({ research, nodes: nodes.results ?? [], assignments: assignments.results ?? [], alternatives: (alternatives.results ?? []).map((item) => ({ ...item, imageUrl: item.has_image ? `/api/researches/${researchId}/alternatives/${item.id}/image` : null })) });
       }
       if (action === "activate" && request.method === "POST") {
         const closesAt = research.closes_at ? Date.parse(String(research.closes_at)) : NaN;
@@ -512,7 +591,12 @@ export default {
             .bind(versionId, leaf.id).first<{ count: number }>();
           if (Number(count?.count ?? 0) < 2) return json({ error: "Для каждого критерия или подкритерия добавьте минимум две альтернативы." }, 422);
         }
-        const modelNodes = await env.DB.prepare("SELECT id, parent_id, node_type, position, title FROM hierarchy_nodes WHERE research_version_id = ? ORDER BY position")
+        if (research.alternative_presentation === "image") {
+          const images = await env.DB.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN image_object_key IS NOT NULL THEN 1 ELSE 0 END) AS uploaded
+            FROM research_alternatives WHERE research_version_id = ?`).bind(versionId).first<{ total: number; uploaded: number }>();
+          if (!Number(images?.total ?? 0) || Number(images?.uploaded ?? 0) !== Number(images?.total ?? 0)) return json({ error: "Для каждого сравниваемого объекта загрузите изображение до запуска исследования." }, 422);
+        }
+        const modelNodes = await env.DB.prepare("SELECT id, parent_id, node_type, position, title, alternative_id FROM hierarchy_nodes WHERE research_version_id = ? ORDER BY position")
           .bind(versionId).all<HierarchyNode>();
         const questionCount = evaluationQuestions(modelNodes.results ?? [], String(research.alternative_method)).length;
         if (questionCount > 2500) return json({ error: "В этой версии слишком много вопросов на одного эксперта (более 2500). Сократите число критериев или альтернатив." }, 422);
@@ -534,15 +618,22 @@ export default {
           const body = await readJson(request, 128 * 1024) as Record<string, unknown>;
           const goal = typeof body.goal === "string" ? body.goal.trim() : "";
           const criteria = body.criteria;
-          const alternatives = body.alternatives;
+          const alternativeInput = body.alternatives;
+          const presentation = body.presentation === undefined ? String(research.alternative_presentation) : body.presentation;
           const isTitle = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0 && x.trim().length <= 180;
-          if (!isTitle(goal) || !Array.isArray(criteria) || criteria.length < 1 || criteria.length > 50 || !Array.isArray(alternatives) || alternatives.length < 2 || alternatives.length > 200 || criteria.some((c) => !c || typeof c !== "object" || !isTitle((c as Record<string, unknown>).title) || !Array.isArray((c as Record<string, unknown>).subcriteria) || ((c as Record<string, unknown>).subcriteria as unknown[]).length > 50 || ((c as Record<string, unknown>).subcriteria as unknown[]).some((s) => !isTitle(s))) || alternatives.some((a) => !isTitle(a))) {
+          if (!isTitle(goal) || !["text", "image"].includes(String(presentation)) || !Array.isArray(criteria) || criteria.length < 1 || criteria.length > 50 || !Array.isArray(alternativeInput) || alternativeInput.length < 2 || alternativeInput.length > 200 || criteria.some((c) => !c || typeof c !== "object" || !isTitle((c as Record<string, unknown>).title) || !Array.isArray((c as Record<string, unknown>).subcriteria) || ((c as Record<string, unknown>).subcriteria as unknown[]).length > 50 || ((c as Record<string, unknown>).subcriteria as unknown[]).some((s) => !isTitle(s))) || alternativeInput.some((a) => !a || typeof a !== "object" || !isTitle((a as Record<string, unknown>).title) || ((a as Record<string, unknown>).id !== undefined && (typeof (a as Record<string, unknown>).id !== "string" || !/^[0-9a-f-]{32,36}$/i.test((a as Record<string, unknown>).id as string))))) {
             return json({ error: "Укажите цель, от 1 до 50 критериев, до 50 подкритериев на критерий и от 2 до 200 альтернатив." }, 422);
           }
           const norm = (v: string) => v.trim().toLocaleLowerCase("ru-RU");
-          if (new Set((criteria as Array<{ title: string }>).map((c) => norm(c.title))).size !== criteria.length || new Set((alternatives as string[]).map(norm)).size !== alternatives.length) return json({ error: "Названия критериев и альтернатив должны быть уникальны в своих списках." }, 422);
+          const alternativeRows = (alternativeInput as Array<{ id?: string; title: string }>).map((item) => ({ id: item.id, title: item.title.trim() }));
+          if (new Set((criteria as Array<{ title: string }>).map((c) => norm(c.title))).size !== criteria.length || new Set(alternativeRows.map((item) => norm(item.title))).size !== alternativeRows.length || new Set(alternativeRows.map((item) => item.id).filter(Boolean)).size !== alternativeRows.filter((item) => item.id).length) return json({ error: "Названия критериев и альтернатив должны быть уникальны в своих списках." }, 422);
+          const oldAlternativesResult = await env.DB.prepare(`SELECT id, title, image_object_key, image_content_type, image_size FROM research_alternatives WHERE research_version_id = ?`)
+            .bind(versionId).all<{ id: string; title: string; image_object_key: string | null; image_content_type: string | null; image_size: number | null }>();
+          const oldAlternatives = new Map((oldAlternativesResult.results ?? []).map((item) => [item.id, item]));
+          for (const item of alternativeRows) if (item.id && !oldAlternatives.has(item.id)) return json({ error: "Альтернатива относится к другой версии исследования." }, 422);
+          for (const item of alternativeRows) if (!item.id) item.id = newId();
           const leaves = (criteria as Array<{ subcriteria: string[] }>).reduce((total, c) => total + Math.max(1, c.subcriteria.length), 0);
-          if (leaves * alternatives.length > 4000) return json({ error: "Слишком большая структура: сократите число листовых критериев или альтернатив." }, 422);
+          if (leaves * alternativeRows.length > 4000) return json({ error: "Слишком большая структура: сократите число листовых критериев или альтернатив." }, 422);
           const now = new Date().toISOString();
           const goalId = newId();
           const statements: D1Statement[] = [
@@ -550,8 +641,22 @@ export default {
             env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'subcriterion'").bind(versionId),
             env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'criterion'").bind(versionId),
             env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id = ? AND node_type = 'goal'").bind(versionId),
-            env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, NULL, 'goal', 0, ?, ?)").bind(goalId, versionId, goal, now),
           ];
+          const keepIds = alternativeRows.map((item) => item.id!);
+          const removedAlternatives = [...oldAlternatives.values()].filter((item) => !keepIds.includes(item.id));
+          for (const removed of removedAlternatives) statements.push(env.DB.prepare("DELETE FROM research_alternatives WHERE id = ? AND research_version_id = ?").bind(removed.id, versionId));
+          for (const item of alternativeRows) if (oldAlternatives.has(item.id!)) statements.push(env.DB.prepare("UPDATE research_alternatives SET title = ? WHERE id = ? AND research_version_id = ?")
+            .bind(`__editing_${item.id}`, item.id, versionId));
+          for (let position = 0; position < alternativeRows.length; position++) {
+            const item = alternativeRows[position];
+            if (oldAlternatives.has(item.id!)) statements.push(env.DB.prepare("UPDATE research_alternatives SET position = ?, title = ?, updated_at = ? WHERE id = ? AND research_version_id = ?")
+              .bind(position, item.title, now, item.id, versionId));
+            else statements.push(env.DB.prepare(`INSERT INTO research_alternatives (id, research_version_id, position, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
+              .bind(item.id, versionId, position, item.title, now, now));
+          }
+          statements.push(
+            env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, NULL, 'goal', 0, ?, ?)").bind(goalId, versionId, goal, now),
+          );
           let leafCount = 0;
           (criteria as Array<{ title: string; subcriteria: string[] }>).forEach((criterion, ci) => {
             const criterionId = newId();
@@ -566,18 +671,19 @@ export default {
             }) : [criterionId];
             for (const parentId of criterionLeaves) {
               leafCount++;
-              (alternatives as string[]).forEach((alternative, ai) => {
-                statements.push(env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at) VALUES (?, ?, ?, 'alternative', ?, ?, ?)")
-                  .bind(newId(), versionId, parentId, ai, alternative.trim(), now));
+              alternativeRows.forEach((alternative, ai) => {
+                statements.push(env.DB.prepare("INSERT INTO hierarchy_nodes (id, research_version_id, parent_id, node_type, position, title, created_at, alternative_id) VALUES (?, ?, ?, 'alternative', ?, ?, ?, ?)")
+                  .bind(newId(), versionId, parentId, ai, alternative.title, now, alternative.id));
               });
             }
           });
-          statements.push(env.DB.prepare("UPDATE research_versions SET definition_json = ? WHERE id = ?")
-            .bind(JSON.stringify({ goal: goal.trim(), criteria, alternatives, leafCount }), versionId));
+          statements.push(env.DB.prepare("UPDATE research_versions SET definition_json = ?, alternative_presentation = ? WHERE id = ?")
+            .bind(JSON.stringify({ goal: goal.trim(), criteria, alternatives: alternativeRows, leafCount }), presentation, versionId));
           statements.push(env.DB.prepare("UPDATE researches SET updated_at = ? WHERE id = ?").bind(now, researchId));
-          statements.push(auditStatement(env, String(research.workspace_id), String(user.id), "research.structure_saved", "research_version", versionId, { criteria: criteria.length, leafCriteria: leafCount, alternatives: alternatives.length }, now));
+          statements.push(auditStatement(env, String(research.workspace_id), String(user.id), "research.structure_saved", "research_version", versionId, { criteria: criteria.length, leafCriteria: leafCount, alternatives: alternativeRows.length }, now));
           await env.DB.batch(statements);
-          return json({ status: "saved", goal: goal.trim(), criteria: criteria.length, leafCriteria: leafCount, alternatives: alternatives.length });
+          if (env.IMAGES) await Promise.all(removedAlternatives.filter((item) => item.image_object_key).map((item) => env.IMAGES.delete(String(item.image_object_key)).catch(() => undefined)));
+          return json({ status: "saved", goal: goal.trim(), criteria: criteria.length, leafCriteria: leafCount, alternatives: alternativeRows.map((item, position) => ({ ...item, position, hasImage: oldAlternatives.get(item.id!)?.image_object_key != null, imageUrl: oldAlternatives.get(item.id!)?.image_object_key ? `/api/researches/${researchId}/alternatives/${item.id}/image` : null })) });
         } catch (error) {
           if (error instanceof AHPValidationError) return json({ error: error.message }, 422);
           return json({ error: "Не удалось сохранить структуру." }, 500);
