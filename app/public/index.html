@@ -61,14 +61,16 @@
         <div class="admin-grid">
           <section class="admin-card">
             <h3>Добавить эксперта</h3>
-            <p class="card-help">Укажите логин ранее созданного пользователя, чтобы прикрепить его, или задайте пароль для нового аккаунта.</p>
+            <p class="card-help">Для нового эксперта задайте пароль длиной не менее 12 символов. Чтобы прикрепить уже созданную учётную запись, введите её логин и оставьте пароль пустым. Пробелы в начале и конце логина удаляются.</p>
             <form id="expert-form" class="stack-form">
               <label>Логин<input name="login" required minlength="3" maxlength="120" /></label>
               <label>Имя эксперта<input name="displayName" required maxlength="120" /></label>
               <label>Пароль для нового аккаунта<input name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" /></label>
               <button type="submit">Добавить эксперта</button>
             </form>
-            <ul id="expert-list" class="simple-list"></ul>
+            <label class="search-label" for="expert-search">Поиск эксперта</label>
+            <input id="expert-search" type="search" placeholder="Логин или имя" />
+            <div id="expert-list" class="directory-list"></div>
           </section>
           <section class="admin-card">
             <h3>Создать исследование</h3>
@@ -77,7 +79,14 @@
               <label>Цель<textarea name="objective" rows="3" maxlength="4000" required></textarea></label>
               <label>Метод оценивания<select name="method"><option value="rating_1_7">Рейтинговая шкала 1–7</option><option value="pairwise">Попарные сравнения AHP</option></select></label>
               <label>Как показывать сравниваемые объекты<select name="presentation"><option value="image">Изображения</option><option value="text">Только подписи объектов</option></select></label>
-              <label>Назначить экспертов<select id="research-experts" name="expertIds" multiple size="4"></select></label>
+              <fieldset class="expert-picker">
+                <legend>Назначить экспертов</legend>
+                <input id="research-expert-search" type="search" placeholder="Поиск по имени или логину" aria-label="Поиск экспертов для исследования" />
+                <p id="research-expert-count" class="card-help">Выбрано: 0</p>
+                <div id="research-expert-selected" class="expert-selected"></div>
+                <div id="research-expert-selection" class="expert-selection"></div>
+                <div id="research-expert-checklist" class="expert-checklist"></div>
+              </fieldset>
               <label>Часовой пояс<input name="timezone" required maxlength="80" /></label>
               <label>Открыть оценивание<input name="opensAt" type="datetime-local" /></label>
               <label>Закрыть оценивание<input name="closesAt" type="datetime-local" /></label>
@@ -88,11 +97,23 @@
         <section id="expert-home" class="admin-card expert-home" hidden><h3>Назначенные исследования</h3><div id="my-assignments" class="research-list"></div>
           <section id="assessment-panel" class="assessment-panel" hidden>
             <div class="editor-heading"><div><p class="eyebrow">Анкета эксперта</p><h3 id="assessment-title"></h3></div><button id="close-assessment" class="secondary-button" type="button">К списку</button></div>
+            <aside id="assessment-instructions" class="assessment-instructions" aria-label="Инструкция"></aside>
             <p id="assessment-status" class="auth-message" role="status" aria-live="polite"></p>
             <div id="assessment-questions" class="assessment-questions"></div>
+            <section id="assessment-results" class="assessment-results" hidden aria-live="polite"></section>
             <div class="editor-actions assessment-actions"><button id="save-assessment" type="button">Сохранить черновик</button><button id="submit-assessment" class="secondary-button" type="button">Отправить анкету</button></div>
           </section>
         </section>
+        <dialog id="expert-edit-dialog" class="app-dialog">
+          <form id="expert-edit-form" class="stack-form">
+            <h3>Редактировать эксперта</h3>
+            <p class="card-help">Логин и имя принадлежат общей учётной записи, поэтому изменения отразятся во всех рабочих пространствах этого пользователя.</p>
+            <input name="id" type="hidden" />
+            <label>Логин<input name="login" required minlength="3" maxlength="120" /></label>
+            <label>Имя<input name="displayName" required maxlength="120" /></label>
+            <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-expert-edit">Отмена</button><button type="submit">Сохранить</button></div>
+          </form>
+        </dialog>
         <section class="admin-card research-list-card"><h3>Исследования</h3><div id="research-list" class="research-list"></div></section>
         <section id="research-editor" class="admin-card research-editor" hidden>
           <div class="editor-heading"><div><p class="eyebrow">Черновик</p><h3 id="editor-title">Структура исследования</h3></div><button id="close-editor" class="secondary-button" type="button">Закрыть</button></div>
@@ -126,10 +147,11 @@
       </section>
 
       <footer class="page-footer">
-        <span>Индивидуальные оценки доступны только их авторам.</span>
-        <span>Групповой результат открывается после завершения исследования.</span>
+        <div><strong>Разработчик: Калков Дмитрий, 2026 г.</strong><br />Индивидуальные оценки доступны только их авторам; групповой результат открывается после завершения исследования.</div>
+        <div class="developer-contacts"><strong>Контактная информация</strong><br />Электронная почта: <a href="mailto:DmitreyRUS@yandex.ru">DmitreyRUS@yandex.ru</a><br />Telegram: <a href="https://t.me/dmitryrus90" target="_blank" rel="noopener noreferrer">@dmitryrus90</a><br />GitHub: <a href="https://github.com/DmitryRUS90" target="_blank" rel="noopener noreferrer">DmitryRUS90</a></div>
       </footer>
     </main>
     <script type="module" src="/app.js"></script>
   </body>
 </html>
+

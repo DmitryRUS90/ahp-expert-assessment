@@ -32,3 +32,4 @@ SET alternative_id = (
 WHERE node_type = 'alternative';
 
 CREATE INDEX idx_hierarchy_nodes_alternative ON hierarchy_nodes(alternative_id);
+

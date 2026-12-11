@@ -22,5 +22,9 @@
       "binding": "IMAGES",
       "bucket_name": "ahp-expert-assessment-images"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  }
 }
+

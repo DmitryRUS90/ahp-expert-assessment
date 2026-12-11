@@ -1,4 +1,4 @@
-import { AHPValidationError, analyzePairwiseMatrix } from "./ahp";
+import { AHPValidationError, analyzePairwiseMatrix, calculateHierarchyPriority, summarizeIndividualResults, type CalculationNode, type IndividualHierarchyResult } from "./ahp";
 
 interface AssetsBinding {
   fetch(request: Request): Promise<Response>;
@@ -138,7 +138,7 @@ async function sha256Base64(bytes: Uint8Array): Promise<string> {
 }
 
 async function workspaceRole(env: Env, userId: string, workspaceId: string): Promise<string | null> {
-  const row = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE user_id = ? AND workspace_id = ?")
+  const row = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE user_id = ? AND workspace_id = ? AND is_active = 1")
     .bind(userId, workspaceId).first<{ role: string }>();
   return row?.role ?? null;
 }
@@ -149,7 +149,7 @@ function auditStatement(env: Env, workspaceId: string, actorId: string, action: 
 }
 
 interface HierarchyNode { id: string; parent_id: string | null; node_type: string; position: number; title: string; alternative_id?: string | null }
-interface EvaluationQuestion { key: string; type: "rating" | "pairwise"; groupTitle: string; itemTitle?: string; itemImageUrl?: string; firstTitle?: string; secondTitle?: string; firstImageUrl?: string; secondImageUrl?: string }
+interface EvaluationQuestion { key: string; type: "rating" | "pairwise"; groupTitle: string; itemId?: string; itemTitle?: string; itemImageUrl?: string; firstTitle?: string; secondTitle?: string; firstImageUrl?: string; secondImageUrl?: string; comparisonKind?: "criteria" | "alternatives" }
 
 function evaluationQuestions(nodes: HierarchyNode[], method: string, researchId = "", presentation = "text"): EvaluationQuestion[] {
   const imageUrl = (node: HierarchyNode) => presentation === "image" && node.alternative_id ? `/api/researches/${researchId}/alternatives/${node.alternative_id}/image` : undefined;
@@ -158,21 +158,24 @@ function evaluationQuestions(nodes: HierarchyNode[], method: string, researchId 
   if (!goal) return [];
   const topCriteria = childrenOf(goal.id).filter((node) => node.node_type === "criterion");
   const questions: EvaluationQuestion[] = [];
-  const compareGroup = (parent: HierarchyNode, items: HierarchyNode[]) => {
+  const compareGroup = (parent: HierarchyNode, items: HierarchyNode[], comparisonKind: "criteria" | "alternatives") => {
+    const groupTitle = comparisonKind === "criteria"
+      ? parent.node_type === "goal" ? "Критерии верхнего уровня" : `Подкритерии критерия «${parent.title}»`
+      : `Альтернативы по критерию «${parent.title}»`;
     for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
-      questions.push({ key: `pairwise:${parent.id}:${items[i].id}:${items[j].id}`, type: "pairwise", groupTitle: parent.title, firstTitle: items[i].title, secondTitle: items[j].title, firstImageUrl: imageUrl(items[i]), secondImageUrl: imageUrl(items[j]) });
+      questions.push({ key: `pairwise:${parent.id}:${items[i].id}:${items[j].id}`, type: "pairwise", groupTitle, firstTitle: items[i].title, secondTitle: items[j].title, firstImageUrl: imageUrl(items[i]), secondImageUrl: imageUrl(items[j]), comparisonKind });
     }
   };
-  compareGroup(goal, topCriteria);
+  compareGroup(goal, topCriteria, "criteria");
   for (const criterion of topCriteria) {
     const subcriteria = childrenOf(criterion.id).filter((node) => node.node_type === "subcriterion");
     const leaves = subcriteria.length ? subcriteria : [criterion];
-    if (subcriteria.length) compareGroup(criterion, subcriteria);
+    if (subcriteria.length) compareGroup(criterion, subcriteria, "criteria");
     for (const leaf of leaves) {
       const alternatives = childrenOf(leaf.id).filter((node) => node.node_type === "alternative");
       if (method === "rating_1_7") {
-        for (const alternative of alternatives) questions.push({ key: `rating:${leaf.id}:${alternative.id}`, type: "rating", groupTitle: leaf.title, itemTitle: alternative.title, itemImageUrl: imageUrl(alternative) });
-      } else compareGroup(leaf, alternatives);
+        for (const alternative of alternatives) questions.push({ key: `rating:${leaf.id}:${alternative.id}`, type: "rating", groupTitle: leaf.title, itemId: alternative.alternative_id ?? alternative.id, itemTitle: alternative.title, itemImageUrl: imageUrl(alternative) });
+      } else compareGroup(leaf, alternatives, "alternatives");
     }
   }
   return questions;
@@ -189,10 +192,70 @@ function evaluationWindow(assignment: Record<string, unknown>, now = Date.now())
 }
 
 async function saveResponseBatch(env: Env, statements: D1Statement[]): Promise<void> {
-  for (let i = 0; i < statements.length; i += 200) await env.DB.batch(statements.slice(i, i + 200));
+  for (let i = 0; i < statements.length; i += 80) await env.DB.batch(statements.slice(i, i + 80));
+}
+
+async function calculateResearch(env: Env, researchId: string): Promise<void> {
+  const research = await env.DB.prepare(`SELECT r.id, r.status, v.id AS version_id, v.alternative_method, v.algorithm_version, v.ri_table_version
+    FROM researches r JOIN research_versions v ON v.research_id = r.id
+    WHERE r.id = ? ORDER BY v.version_number DESC LIMIT 1`).bind(researchId).first<Record<string, unknown>>();
+  if (!research) return;
+  const sessions = await env.DB.prepare(`SELECT s.id AS session_id, a.id AS assignment_id, j.response_key, j.payload_json
+    FROM expert_assignments a JOIN evaluation_sessions s ON s.assignment_id = a.id AND s.status = 'submitted'
+    JOIN judgments j ON j.evaluation_session_id = s.id
+    WHERE a.research_id = ? AND a.status = 'submitted' ORDER BY a.id, j.response_key`).bind(researchId).all<{ session_id: string; assignment_id: string; response_key: string; payload_json: string }>();
+  const grouped = new Map<string, { sessionId: string; assignmentId: string; responses: Record<string, number> }>();
+  for (const row of sessions.results ?? []) {
+    let item = grouped.get(row.assignment_id);
+    if (!item) { item = { sessionId: row.session_id, assignmentId: row.assignment_id, responses: {} }; grouped.set(row.assignment_id, item); }
+    try { item.responses[row.response_key] = JSON.parse(row.payload_json).value; } catch { /* malformed records fail validation below */ }
+  }
+  if (!grouped.size) return;
+  const nodeRows = await env.DB.prepare(`SELECT id, parent_id, node_type, position, title, alternative_id FROM hierarchy_nodes
+    WHERE research_version_id = ? ORDER BY position`).bind(research.version_id).all<CalculationNode>();
+  const individual = [...grouped.values()].map((item) => ({ ...item, result: calculateHierarchyPriority(nodeRows.results ?? [], String(research.alternative_method) as "pairwise" | "rating_1_7", item.responses) }));
+  const summary = summarizeIndividualResults(individual.map((item) => item.result));
+  const sessionsIncluded = individual.map((item) => item.sessionId);
+  const snapshot = { versionId: research.version_id, method: research.alternative_method, aggregation: "AIP", included: individual.map(({ assignmentId, sessionId, responses, result }) => ({ assignmentId, sessionId, responses, result })) };
+  const hash = await digest(JSON.stringify(snapshot));
+  const runId = newId(); const now = new Date().toISOString();
+  const pending = await env.DB.prepare(`SELECT COUNT(*) AS count FROM expert_assignments WHERE research_id = ? AND status NOT IN ('submitted','expired_incomplete','closed_incomplete')`).bind(researchId).first<{ count: number }>();
+  const publish = Number(pending?.count ?? 0) === 0;
+  const stmts: D1Statement[] = [
+    env.DB.prepare(`INSERT INTO calculation_runs (id, research_version_id, status, algorithm_version, ri_table_version, input_hash, input_snapshot_json, warnings_json, created_at, completed_at)
+      VALUES (?, ?, 'completed', ?, ?, ?, ?, ?, ?, ?)`).bind(runId, research.version_id, research.algorithm_version, research.ri_table_version, hash, JSON.stringify(snapshot), JSON.stringify(individual.flatMap((item) => item.result.comparisonMatrices.filter((matrix) => matrix.consistencyWarning).map((matrix) => ({ assignmentId: item.assignmentId, parentId: matrix.parentId, cr: matrix.cr })))), now, now),
+    ...sessionsIncluded.map((sessionId) => env.DB.prepare("INSERT INTO calculation_inclusions (calculation_run_id, evaluation_session_id) VALUES (?, ?)").bind(runId, sessionId)),
+    ...individual.map((item) => env.DB.prepare("INSERT INTO individual_results (calculation_run_id, assignment_id, result_json) VALUES (?, ?, ?)").bind(runId, item.assignmentId, JSON.stringify(item.result))),
+    env.DB.prepare("INSERT INTO group_results (calculation_run_id, result_json, created_at) VALUES (?, ?, ?)").bind(runId, JSON.stringify(summary), now),
+    env.DB.prepare(`INSERT INTO publication_states (research_id, calculation_run_id, published_at, state) VALUES (?, ?, ?, ?)
+      ON CONFLICT(research_id) DO UPDATE SET calculation_run_id = excluded.calculation_run_id, published_at = excluded.published_at, state = excluded.state`)
+      .bind(researchId, runId, publish ? now : null, publish ? "published" : "waiting"),
+  ];
+  if (publish) stmts.push(env.DB.prepare("UPDATE researches SET status = 'closed', updated_at = ? WHERE id = ? AND status IN ('active','scheduled')").bind(now, researchId));
+  await saveResponseBatch(env, stmts);
 }
 
 export default {
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE researches SET status = 'active', updated_at = ? WHERE status = 'scheduled' AND opens_at IS NOT NULL AND opens_at <= ? AND (closes_at IS NULL OR closes_at > ?)").bind(now, now, now),
+      env.DB.prepare("UPDATE researches SET status = 'closed', updated_at = ? WHERE status IN ('active','scheduled') AND closes_at IS NOT NULL AND closes_at <= ?").bind(now, now),
+      env.DB.prepare(`UPDATE expert_assignments SET status = 'expired_incomplete', closed_at = ? WHERE status IN ('invited','active')
+        AND ((deadline_at IS NOT NULL AND deadline_at <= ?) OR EXISTS (SELECT 1 FROM researches r WHERE r.id = expert_assignments.research_id AND r.closes_at IS NOT NULL AND r.closes_at <= ?))`).bind(now, now, now),
+      env.DB.prepare(`UPDATE evaluation_sessions SET status = 'closed' WHERE status IN ('not_started','draft','reopened') AND assignment_id IN
+        (SELECT id FROM expert_assignments WHERE status IN ('expired_incomplete','closed_incomplete'))`).bind(),
+      env.DB.prepare(`UPDATE researches SET status = 'closed', updated_at = ? WHERE status IN ('active','scheduled')
+        AND EXISTS (SELECT 1 FROM expert_assignments a WHERE a.research_id = researches.id)
+        AND NOT EXISTS (SELECT 1 FROM expert_assignments a WHERE a.research_id = researches.id AND a.status IN ('invited','active'))`).bind(now),
+    ]);
+    const ready = await env.DB.prepare(`SELECT r.id FROM researches r WHERE r.status IN ('closed','active') AND EXISTS
+      (SELECT 1 FROM expert_assignments a WHERE a.research_id = r.id)
+      AND NOT EXISTS (SELECT 1 FROM expert_assignments a WHERE a.research_id = r.id AND a.status NOT IN ('submitted','expired_incomplete','closed_incomplete'))`).all<{ id: string }>();
+    for (const item of ready.results ?? []) {
+      try { await calculateResearch(env, item.id); } catch (error) { console.error("Scheduled AHP calculation failed", item.id, error); }
+    }
+  },
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
@@ -279,6 +342,49 @@ export default {
       return response;
     }
 
+    const expertManagementRoute = url.pathname.match(/^\/api\/workspaces\/([0-9a-f-]{36})\/experts\/([0-9a-f-]{36})$/i);
+    if (expertManagementRoute && ["PATCH", "DELETE"].includes(request.method)) {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const [, workspaceId, expertId] = expertManagementRoute;
+      if (await workspaceRole(env, String(user.id), workspaceId) !== "admin") return json({ error: "Рабочее пространство не найдено." }, 404);
+      const membership = await env.DB.prepare("SELECT role, is_active FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
+        .bind(workspaceId, expertId).first<{ role: string; is_active: number }>();
+      if (!membership || membership.role !== "expert") return json({ error: "Эксперт не найден." }, 404);
+      const now = new Date().toISOString();
+      if (request.method === "PATCH") {
+        let body: Record<string, unknown>;
+        try { body = await readJson(request, 8 * 1024) as Record<string, unknown>; }
+        catch (error) { return json({ error: error instanceof Error ? error.message : "Некорректный запрос." }, 422); }
+        const login = typeof body.login === "string" ? body.login.trim() : "";
+        const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+        if (!validLogin(login) || displayName.length < 1 || displayName.length > 120) return json({ error: "Укажите корректные логин и имя эксперта." }, 422);
+        try {
+          await env.DB.batch([
+            env.DB.prepare("UPDATE user_accounts SET login = ?, display_name = ?, updated_at = ? WHERE id = ?").bind(login, displayName, now, expertId),
+            auditStatement(env, workspaceId, String(user.id), "expert.updated", "user", expertId, { login, displayName }, now),
+          ]);
+          return json({ status: "updated", expert: { id: expertId, login, display_name: displayName, is_active: membership.is_active } });
+        } catch { return json({ error: "Не удалось сохранить данные. Возможно, такой логин уже занят." }, 409); }
+      }
+      const impacted = await env.DB.prepare(`SELECT DISTINCT research_id FROM expert_assignments WHERE expert_id = ? AND status IN ('invited','active')
+        AND research_id IN (SELECT id FROM researches WHERE workspace_id = ?)`).bind(expertId, workspaceId).all<{ research_id: string }>();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE workspace_memberships SET is_active = 0 WHERE workspace_id = ? AND user_id = ?").bind(workspaceId, expertId),
+        env.DB.prepare(`UPDATE expert_assignments SET status = 'closed_incomplete', closed_at = ? WHERE expert_id = ? AND status IN ('invited','active')
+          AND research_id IN (SELECT id FROM researches WHERE workspace_id = ?)`).bind(now, expertId, workspaceId),
+        env.DB.prepare(`UPDATE evaluation_sessions SET status = 'closed' WHERE status IN ('not_started','draft','reopened') AND assignment_id IN
+          (SELECT id FROM expert_assignments WHERE expert_id = ? AND status = 'closed_incomplete' AND research_id IN (SELECT id FROM researches WHERE workspace_id = ?))`).bind(expertId, workspaceId),
+        env.DB.prepare(`UPDATE researches SET status = 'closed', updated_at = ? WHERE workspace_id = ? AND status IN ('active','scheduled') AND NOT EXISTS
+          (SELECT 1 FROM expert_assignments a WHERE a.research_id = researches.id AND a.status IN ('invited','active'))`).bind(now, workspaceId),
+        auditStatement(env, workspaceId, String(user.id), "expert.removed", "user", expertId, { retainedHistory: true }, now),
+      ]);
+      for (const row of impacted.results ?? []) {
+        try { await calculateResearch(env, row.research_id); } catch (error) { console.error("Result refresh after expert removal failed", error); }
+      }
+      return json({ status: "removed", historyRetained: true });
+    }
+
     const workspaceRoute = url.pathname.match(/^\/api\/workspaces\/([0-9a-f-]{36})\/(experts|researches)$/i);
     if (workspaceRoute && ["GET", "POST"].includes(request.method)) {
       const user = await currentUser(request, env);
@@ -286,46 +392,63 @@ export default {
       const [, workspaceId, resource] = workspaceRoute;
       const role = await workspaceRole(env, String(user.id), workspaceId);
       if (!role) return json({ error: "Рабочее пространство не найдено." }, 404);
+      if (resource === "experts" && role !== "admin") return json({ error: "Недостаточно прав." }, 403);
       if (request.method === "POST" && role !== "admin") return json({ error: "Недостаточно прав." }, 403);
       try {
         if (resource === "experts" && request.method === "GET") {
-          const experts = await env.DB.prepare(`SELECT u.id, u.login, u.display_name, u.is_active, wm.created_at AS added_at
+          const query = typeof url.searchParams.get("q") === "string" ? String(url.searchParams.get("q")).trim() : "";
+          const experts = await env.DB.prepare(`SELECT u.id, u.login, u.display_name, u.is_active, wm.is_active AS workspace_active, wm.created_at AS added_at
             FROM workspace_memberships wm JOIN user_accounts u ON u.id = wm.user_id
-            WHERE wm.workspace_id = ? AND wm.role = 'expert' ORDER BY u.display_name COLLATE NOCASE`)
-            .bind(workspaceId).all();
-          return json({ experts: experts.results ?? [] });
+            WHERE wm.workspace_id = ? AND wm.role = 'expert' AND (? = 1 OR wm.is_active = 1)
+            ORDER BY wm.is_active DESC, u.display_name COLLATE NOCASE LIMIT ?`)
+            .bind(workspaceId, query ? 1 : 0, query ? 10000 : 1000).all<Record<string, unknown>>();
+          const normalizedQuery = query.toLocaleLowerCase("ru-RU");
+          const filtered = (experts.results ?? []).filter((expert) => !normalizedQuery || `${expert.login} ${expert.display_name}`.toLocaleLowerCase("ru-RU").includes(normalizedQuery));
+          return json({ experts: filtered });
         }
         if (resource === "experts" && request.method === "POST") {
           const body = await readJson(request, 8 * 1024) as Record<string, unknown>;
-          if (!validLogin(body.login) || typeof body.displayName !== "string" || body.displayName.trim().length < 1 || body.displayName.length > 120 || (body.password !== undefined && !validPassword(body.password))) {
+          const login = typeof body.login === "string" ? body.login.trim() : body.login;
+          if (!validLogin(login) || typeof body.displayName !== "string" || body.displayName.trim().length < 1 || body.displayName.length > 120 || (body.password !== undefined && !validPassword(body.password))) {
             return json({ error: "Укажите логин, имя и при создании нового аккаунта пароль длиной не менее 12 символов." }, 422);
           }
           const now = new Date().toISOString();
           let account = await env.DB.prepare("SELECT id, display_name FROM user_accounts WHERE login = ? COLLATE NOCASE")
-            .bind(body.login.trim()).first<{ id: string; display_name: string }>();
+            .bind(login).first<{ id: string; display_name: string }>();
           const isNew = !account;
           if (isNew && !validPassword(body.password)) return json({ error: "Для нового эксперта задайте пароль длиной не менее 12 символов." }, 422);
           if (account) {
-            const existing = await env.DB.prepare("SELECT role FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
-              .bind(workspaceId, account.id).first<{ role: string }>();
-            if (existing) return json({ error: existing.role === "expert" ? "Этот эксперт уже добавлен." : "Пользователь уже имеет права администратора в этом пространстве." }, 409);
+            const existing = await env.DB.prepare("SELECT role, is_active FROM workspace_memberships WHERE workspace_id = ? AND user_id = ?")
+              .bind(workspaceId, account.id).first<{ role: string; is_active: number }>();
+            if (existing?.is_active) return json({ error: existing.role === "expert" ? "Этот эксперт уже добавлен." : "Пользователь уже имеет права администратора в этом пространстве." }, 409);
+            if (existing && existing.role !== "expert") return json({ error: "Пользователь уже имеет права администратора в этом пространстве." }, 409);
+            if (existing) {
+              await env.DB.batch([
+                env.DB.prepare("UPDATE workspace_memberships SET is_active = 1 WHERE workspace_id = ? AND user_id = ?").bind(workspaceId, account.id),
+                auditStatement(env, workspaceId, String(user.id), "expert.reactivated", "user", account.id, {}, now),
+              ]);
+              return json({ expert: { id: account.id, login: login.trim(), displayName: body.displayName.trim(), created: false, reactivated: true } }, 200);
+            }
           } else {
             account = { id: newId(), display_name: body.displayName.trim() };
           }
           const statements: D1Statement[] = [];
           if (isNew) statements.push(env.DB.prepare(`INSERT INTO user_accounts (id, login, display_name, password_hash, is_active, must_change_password, created_at, updated_at)
             VALUES (?, ?, ?, ?, 1, 0, ?, ?)`)
-            .bind(account.id, body.login.trim(), body.displayName.trim(), await hashPassword(String(body.password)), now, now));
+            .bind(account.id, login, body.displayName.trim(), await hashPassword(String(body.password)), now, now));
           statements.push(env.DB.prepare("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'expert', ?)")
             .bind(workspaceId, account.id, now));
           statements.push(auditStatement(env, workspaceId, String(user.id), "expert.added", "user", account.id, { created: isNew }, now));
           await env.DB.batch(statements);
-          return json({ expert: { id: account.id, login: body.login.trim(), displayName: body.displayName.trim(), created: isNew } }, 201);
+          return json({ expert: { id: account.id, login, displayName: body.displayName.trim(), created: isNew } }, 201);
         }
         if (resource === "researches" && request.method === "GET") {
           const researches = await env.DB.prepare(`SELECT r.id, r.title, r.objective, r.timezone, r.opens_at, r.closes_at, r.status, r.updated_at,
               v.id AS version_id, v.version_number, v.alternative_method, v.alternative_presentation,
-              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id) AS expert_count
+              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id) AS expert_count,
+              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status = 'submitted') AS submitted_count,
+              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status IN ('invited','active')) AS pending_count,
+              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status IN ('expired_incomplete','closed_incomplete')) AS incomplete_count
             FROM researches r LEFT JOIN research_versions v ON v.research_id = r.id
               AND v.version_number = (SELECT MAX(v2.version_number) FROM research_versions v2 WHERE v2.research_id = r.id)
             WHERE r.workspace_id = ? ORDER BY r.updated_at DESC`).bind(workspaceId).all();
@@ -385,7 +508,8 @@ export default {
         FROM expert_assignments a JOIN researches r ON r.id = a.research_id
         JOIN research_versions v ON v.id = a.research_version_id
         LEFT JOIN evaluation_sessions s ON s.assignment_id = a.id
-        WHERE a.expert_id = ? ORDER BY COALESCE(a.deadline_at, r.closes_at, '9999')`).bind(user.id).all();
+        WHERE a.expert_id = ? AND EXISTS (SELECT 1 FROM workspace_memberships wm WHERE wm.workspace_id = r.workspace_id AND wm.user_id = a.expert_id AND wm.is_active = 1)
+        ORDER BY COALESCE(a.deadline_at, r.closes_at, '9999')`).bind(user.id).all();
       return json({ assignments: rows.results ?? [] });
     }
 
@@ -399,7 +523,8 @@ export default {
           r.timezone, r.workspace_id, v.id AS version_id, v.alternative_method, v.alternative_presentation
         FROM expert_assignments a JOIN researches r ON r.id = a.research_id
         JOIN research_versions v ON v.id = a.research_version_id
-        WHERE a.id = ? AND a.expert_id = ?`).bind(assignmentId, user.id).first<Record<string, unknown>>();
+        WHERE a.id = ? AND a.expert_id = ? AND EXISTS (SELECT 1 FROM workspace_memberships wm WHERE wm.workspace_id = r.workspace_id AND wm.user_id = a.expert_id AND wm.is_active = 1)`)
+        .bind(assignmentId, user.id).first<Record<string, unknown>>();
       if (!assignment) return json({ error: "Назначенное исследование не найдено." }, 404);
       const window = evaluationWindow(assignment);
       const nodesResult = await env.DB.prepare(`SELECT id, parent_id, node_type, position, title, alternative_id FROM hierarchy_nodes
@@ -417,7 +542,12 @@ export default {
           try { responses[item.response_key] = JSON.parse(item.payload_json).value; } catch { /* malformed historical record is not echoed */ }
         }
         const writableAssignment = ["invited", "active"].includes(String(assignment.assignment_status));
-        return json({ assignment, status: window.status, deadline: window.deadline, editable: window.status === "open" && writableAssignment, submitted: assignment.assignment_status === "submitted" || existingSession?.status === "submitted", session: existingSession, questions, responses });
+        const ownResult = existingSession?.status === "submitted" ? await env.DB.prepare(`SELECT ir.result_json FROM individual_results ir JOIN calculation_runs cr ON cr.id = ir.calculation_run_id
+          WHERE ir.assignment_id = ? AND cr.research_version_id = ? AND cr.status = 'completed' ORDER BY cr.completed_at DESC LIMIT 1`).bind(assignmentId, assignment.version_id).first<{ result_json: string }>() : null;
+        const groupResult = await env.DB.prepare(`SELECT ps.state, gr.result_json FROM publication_states ps LEFT JOIN group_results gr ON gr.calculation_run_id = ps.calculation_run_id WHERE ps.research_id = ?`).bind(assignment.research_id).first<{ state: string; result_json: string | null }>();
+        return json({ assignment, status: window.status, deadline: window.deadline, editable: window.status === "open" && writableAssignment, submitted: assignment.assignment_status === "submitted" || existingSession?.status === "submitted", session: existingSession, questions, responses,
+          ownResult: ownResult ? JSON.parse(ownResult.result_json) : null, groupResult: groupResult?.state === "published" && groupResult.result_json ? JSON.parse(groupResult.result_json) : null,
+          groupResultPending: groupResult?.state !== "published" });
       }
 
       if (request.method === "POST" && (action === "save" || action === "submit")) {
@@ -494,11 +624,73 @@ export default {
             env.DB.prepare("UPDATE expert_assignments SET status = 'submitted', submitted_at = ?, closed_at = ? WHERE id = ? AND status != 'submitted'").bind(now, now, assignmentId),
             auditStatement(env, String(assignment.workspace_id), String(user.id), "evaluation.submitted", "assignment", assignmentId, { responseCount: questions.length }, now),
           ]);
+          try { await calculateResearch(env, String(assignment.research_id)); } catch (error) { console.error("AHP calculation after submission failed", error); }
           return json({ status: "submitted", submittedAt: now, responseCount: questions.length });
         }
         const session = existingSession ?? await env.DB.prepare("SELECT id, last_saved_at FROM evaluation_sessions WHERE assignment_id = ? ORDER BY attempt_number DESC LIMIT 1").bind(assignmentId).first<{ id: string; last_saved_at: string | null }>();
         return json({ status: "saved", savedAt: new Date().toISOString(), sessionId: session?.id });
       }
+    }
+
+    const resultsRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})\/results$/i);
+    if (resultsRoute && request.method === "GET") {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const researchId = resultsRoute[1];
+      const research = await env.DB.prepare("SELECT workspace_id FROM researches WHERE id = ?").bind(researchId).first<{ workspace_id: string }>();
+      if (!research) return json({ error: "Исследование не найдено." }, 404);
+      const role = await workspaceRole(env, String(user.id), research.workspace_id);
+      const assigned = Boolean(await env.DB.prepare(`SELECT 1 AS ok FROM expert_assignments a JOIN workspace_memberships wm ON wm.workspace_id = ? AND wm.user_id = a.expert_id AND wm.is_active = 1
+        WHERE a.research_id = ? AND a.expert_id = ?`).bind(research.workspace_id, researchId, user.id).first());
+      if (role !== "admin" && !assigned) return json({ error: "Исследование не найдено." }, 404);
+      const state = await env.DB.prepare(`SELECT ps.state, ps.published_at, ps.calculation_run_id, gr.result_json FROM publication_states ps LEFT JOIN group_results gr ON gr.calculation_run_id = ps.calculation_run_id WHERE ps.research_id = ?`).bind(researchId).first<{ state: string; published_at: string | null; calculation_run_id: string | null; result_json: string | null }>();
+      if (role !== "admin" && state?.state !== "published") return json({ state: state?.state ?? "waiting", available: false });
+      const individualRows = role === "admin" && state?.calculation_run_id ? await env.DB.prepare(`SELECT u.login, u.display_name, ir.result_json FROM individual_results ir
+        JOIN expert_assignments a ON a.id = ir.assignment_id JOIN user_accounts u ON u.id = a.expert_id
+        WHERE ir.calculation_run_id = ? ORDER BY u.display_name COLLATE NOCASE`).bind(state.calculation_run_id).all<{ login: string; display_name: string; result_json: string }>() : { results: [] };
+      return json({ state: state?.state ?? "waiting", available: Boolean(state?.result_json), publishedAt: state?.published_at, result: state?.result_json ? JSON.parse(state.result_json) : null,
+        individuals: (individualRows.results ?? []).map((row) => ({ login: row.login, displayName: row.display_name, result: JSON.parse(row.result_json) })) });
+    }
+
+    const deleteResearchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})$/i);
+    if (deleteResearchRoute && request.method === "DELETE") {
+      const user = await currentUser(request, env);
+      if (!user) return json({ error: "Требуется вход." }, 401);
+      const researchId = deleteResearchRoute[1];
+      const research = await env.DB.prepare("SELECT id, workspace_id, status FROM researches WHERE id = ?").bind(researchId).first<{ id: string; workspace_id: string; status: string }>();
+      if (!research) return json({ error: "Исследование не найдено." }, 404);
+      if (await workspaceRole(env, String(user.id), research.workspace_id) !== "admin") return json({ error: "Исследование не найдено." }, 404);
+      const versionIds = await env.DB.prepare("SELECT id FROM research_versions WHERE research_id = ?").bind(researchId).all<{ id: string }>();
+      const versions = (versionIds.results ?? []).map((row) => row.id);
+      const imageRows = versions.length ? await env.DB.prepare(`SELECT image_object_key FROM research_alternatives WHERE research_version_id IN (${versions.map(() => "?").join(",")}) AND image_object_key IS NOT NULL`).bind(...versions).all<{ image_object_key: string }>() : { results: [] };
+      const exportRows = await env.DB.prepare(`SELECT object_key FROM export_jobs WHERE calculation_run_id IN
+        (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?) AND object_key IS NOT NULL`).bind(researchId).all<{ object_key: string }>();
+      const now = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(`DELETE FROM export_jobs WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
+        env.DB.prepare(`DELETE FROM calculation_inclusions WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
+        env.DB.prepare(`DELETE FROM individual_results WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
+        env.DB.prepare(`DELETE FROM group_results WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
+        env.DB.prepare("DELETE FROM publication_states WHERE research_id = ?").bind(researchId),
+        env.DB.prepare("DELETE FROM calculation_runs WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?)").bind(researchId),
+        env.DB.prepare(`DELETE FROM judgment_revisions WHERE judgment_id IN (SELECT j.id FROM judgments j JOIN evaluation_sessions s ON s.id = j.evaluation_session_id
+          JOIN expert_assignments a ON a.id = s.assignment_id WHERE a.research_id = ?)`).bind(researchId),
+        env.DB.prepare(`DELETE FROM judgments WHERE evaluation_session_id IN (SELECT s.id FROM evaluation_sessions s JOIN expert_assignments a ON a.id = s.assignment_id WHERE a.research_id = ?)`).bind(researchId),
+        env.DB.prepare("DELETE FROM evaluation_sessions WHERE assignment_id IN (SELECT id FROM expert_assignments WHERE research_id = ?)").bind(researchId),
+        env.DB.prepare("DELETE FROM expert_assignments WHERE research_id = ?").bind(researchId),
+        env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'alternative'").bind(researchId),
+        env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'subcriterion'").bind(researchId),
+        env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'criterion'").bind(researchId),
+        env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'goal'").bind(researchId),
+        env.DB.prepare("DELETE FROM research_alternatives WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?)").bind(researchId),
+        env.DB.prepare("UPDATE audit_events SET research_id = NULL WHERE research_id = ?").bind(researchId),
+        env.DB.prepare("DELETE FROM outbox_events WHERE aggregate_id = ?").bind(researchId),
+        env.DB.prepare("DELETE FROM research_versions WHERE research_id = ?").bind(researchId),
+        env.DB.prepare("DELETE FROM researches WHERE id = ?").bind(researchId),
+        auditStatement(env, research.workspace_id, String(user.id), "research.deleted", "research", researchId, { status: research.status }, now),
+      ]);
+      if (env.IMAGES) await Promise.all([...(imageRows.results ?? []).map((row) => env.IMAGES.delete(row.image_object_key).catch((error) => console.error("Research image cleanup failed", error))), ...(exportRows.results ?? []).map((row) => env.IMAGES.delete(row.object_key).catch((error) => console.error("Research export cleanup failed", error)))]);
+      return json({ status: "deleted" });
     }
 
     const imageRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})\/alternatives\/([0-9a-f-]{32,36})\/image$/i);
@@ -538,7 +730,9 @@ export default {
           return json({ status: "uploaded", imageUrl: url.pathname, contentType: file.type, size: bytes.byteLength });
         } catch { return json({ error: "Не удалось загрузить изображение." }, 500); }
       }
-      const isAssignedExpert = await env.DB.prepare("SELECT 1 AS allowed FROM expert_assignments WHERE research_id = ? AND research_version_id = ? AND expert_id = ? LIMIT 1")
+      const isAssignedExpert = await env.DB.prepare(`SELECT 1 AS allowed FROM expert_assignments a JOIN researches r ON r.id = a.research_id
+        JOIN workspace_memberships wm ON wm.workspace_id = r.workspace_id AND wm.user_id = a.expert_id AND wm.is_active = 1
+        WHERE a.research_id = ? AND a.research_version_id = ? AND a.expert_id = ? LIMIT 1`)
         .bind(researchId, media.version_id, user.id).first();
       if (role !== "admin" && (!isAssignedExpert || ["draft", "archived"].includes(String(media.research_status)))) return json({ error: "Изображение не найдено." }, 404);
       if (!media.image_object_key) return json({ error: "Для этого объекта изображение ещё не загружено." }, 404);
@@ -709,3 +903,4 @@ export default {
     return env.ASSETS.fetch(request);
   },
 };
+

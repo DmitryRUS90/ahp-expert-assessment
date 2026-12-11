@@ -22,6 +22,8 @@ let activeAssignmentId = null;
 let assessmentEditable = false;
 let saveTimer = null;
 let alternativeDrafts = [];
+let selectedResearchExpertIds = new Set();
+let researchExpertDirectory = new Map();
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { accept: "application/json", ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers } });
@@ -50,17 +52,63 @@ function renderList(container, entries, formatter) {
   }
 }
 
+function downloadCsv(filename, rows) {
+  const quote = (value) => `"${String(value ?? "").replaceAll('"', '""')}"`;
+  const text = "\ufeff" + rows.map((row) => row.map(quote).join(";")).join("\r\n");
+  const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" })); link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function resultCsvRows(result) {
+  return [["Раздел", "Критерий/объект", "Оценка", "Место", "Медиана", "Минимум", "Максимум", "Стандартное отклонение", "Первое место"],
+    ["Критерии", "Критерий/подкритерий", "Средний вес экспертов"], ...result.criterionWeights.map((c) => ["Критерии", c.title, c.weight]),
+    ["Объекты", "Объект", "Средняя оценка AIP", "Место", "Медиана", "Минимум", "Максимум", "Стандартное отклонение", "Первое место у экспертов"],
+    ...result.alternatives.map((a) => ["Объекты", a.title, a.score, a.rank, a.median, a.min, a.max, a.standardDeviation, a.firstPlaceCount])];
+}
+
+function fullResearchCsvRows(payload) {
+  const rows = [["ГРУППОВОЙ РЕЗУЛЬТАТ"], ["Завершённых анкет", payload.result.expertCount], ["Согласованность рангов (Kendall W)", payload.result.kendallW ?? "н/д"],
+    ["Средние веса критериев"], ["Критерий", "Вес"], ...payload.result.criterionWeights.map((c) => [c.title, c.weight]),
+    ["Итог по объектам"], ["Объект", "Средний балл", "Место", "Медиана", "Минимум", "Максимум", "Стандартное отклонение", "Первые места"],
+    ...payload.result.alternatives.map((a) => [a.title, a.score, a.rank, a.median, a.min, a.max, a.standardDeviation, a.firstPlaceCount]), [],
+    ["ИНДИВИДУАЛЬНЫЕ РЕЗУЛЬТАТЫ ВСЕХ ЭКСПЕРТОВ"], ["Эксперт", "Логин", "Раздел", "Критерий / объект", "Балл / вес", "Место"]];
+  for (const expert of payload.individuals ?? []) {
+    for (const criterion of expert.result.criterionWeights) rows.push([expert.displayName, expert.login, "Вес критерия", criterion.title, criterion.weight, ""]);
+    for (const alternative of expert.result.alternatives) rows.push([expert.displayName, expert.login, "Оценка объекта", alternative.title, alternative.score, alternative.rank]);
+  }
+  return rows;
+}
+
+function renderColumnChart(container, alternatives, title) {
+  const section = document.createElement("section"); section.className = "chart-section";
+  const heading = document.createElement("h4"); heading.textContent = title; section.append(heading);
+  const note = document.createElement("p"); note.className = "chart-note"; note.textContent = "Высота столбца показана относительно максимального балла в этом рейтинге; исходные баллы подписаны над столбцами."; section.append(note);
+  const scroll = document.createElement("div"); scroll.className = "chart-scroll";
+  const chart = document.createElement("div"); chart.className = "column-chart"; chart.style.gridTemplateColumns = `repeat(${alternatives.length}, minmax(64px, 1fr))`; chart.setAttribute("role", "list"); chart.setAttribute("aria-label", title);
+  const maxScore = Math.max(...alternatives.map((item) => Number(item.score)), 0.000001);
+  for (const item of alternatives) {
+    const column = document.createElement("figure"); column.className = "chart-column"; column.setAttribute("role", "listitem"); column.title = `${item.title}: ${Number(item.score).toFixed(4)}`;
+    const area = document.createElement("div"); area.className = "chart-area";
+    const barHeight = Math.max(2, Number(item.score) / maxScore * 88);
+    area.style.setProperty("--bar-height", `${barHeight}%`);
+    const bar = document.createElement("div"); bar.className = "chart-bar"; bar.style.height = `${barHeight}%`;
+    const score = document.createElement("span"); score.className = "chart-score"; score.textContent = Number(item.score).toFixed(3);
+    area.append(bar, score);
+    const label = document.createElement("figcaption"); label.textContent = item.title;
+    column.append(area, label); chart.append(column);
+  }
+  scroll.append(chart); section.append(scroll); container.append(section);
+}
+
 async function loadAdminLists() {
   const [experts, research] = await Promise.all([
     api(`/api/workspaces/${activeWorkspaceId}/experts`),
     api(`/api/workspaces/${activeWorkspaceId}/researches`),
   ]);
-  renderList(document.querySelector("#expert-list"), experts.experts, (item) => `${item.display_name} · ${item.login}${item.is_active ? "" : " · отключён"}`);
-  const expertSelect = document.querySelector("#research-experts");
-  expertSelect.replaceChildren();
-  for (const expert of experts.experts.filter((item) => item.is_active)) {
-    const option = document.createElement("option"); option.value = expert.id; option.textContent = `${expert.display_name} · ${expert.login}`; expertSelect.append(option);
-  }
+  renderExpertDirectory(experts.experts);
+  const activeExperts = experts.experts.filter((item) => item.is_active && item.workspace_active);
+  researchExpertDirectory = new Map(activeExperts.map((expert) => [expert.id, expert]));
+  renderResearchExpertChecklist(activeExperts);
   const list = document.querySelector("#research-list");
   list.replaceChildren();
   if (!research.researches.length) {
@@ -69,17 +117,144 @@ async function loadAdminLists() {
   for (const item of research.researches) {
     const row = document.createElement("article"); row.className = "research-row";
     const name = document.createElement("strong"); name.textContent = item.title;
-    const meta = document.createElement("span"); meta.textContent = `${item.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"} · ${item.alternative_presentation === "image" ? "изображения" : "подписи"} · черновик · экспертов: ${item.expert_count}`;
+    const statusNames = { draft: "Черновик", scheduled: "Запланировано", active: "В процессе", closed: "Завершено", archived: "В архиве" };
+    const meta = document.createElement("span"); meta.textContent = `${statusNames[item.status] ?? item.status} · ${item.alternative_method === "pairwise" ? "Попарные сравнения" : "Шкала 1–7"} · ${item.alternative_presentation === "image" ? "изображения" : "подписи"}`;
     const objective = document.createElement("p"); objective.textContent = item.objective || "Цель не указана";
-    row.append(name, meta, objective);
+    const deadline = document.createElement("p"); deadline.textContent = item.closes_at ? `Срок: ${new Date(item.closes_at).toLocaleString()}` : "Срок не задан";
+    const progress = document.createElement("p"); progress.textContent = `Оценили: ${item.submitted_count} из ${item.expert_count} · ожидают: ${item.pending_count} · незавершённых закрыто: ${item.incomplete_count}`;
+    row.append(name, meta, objective, deadline, progress);
     if (item.status === "draft") {
       const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Настроить структуру"; edit.dataset.researchId = item.id;
       edit.addEventListener("click", () => openResearchEditor(item.id, item.title));
       row.append(edit);
+    } else {
+      const report = document.createElement("button"); report.type = "button"; report.textContent = "Просмотр результатов";
+      report.addEventListener("click", async () => {
+        try {
+          const payload = await api(`/api/researches/${item.id}/results`);
+          if (!payload.result) { showDashboardMessage("Результат ещё не рассчитан: дождитесь отправки всех анкет или окончания срока.", true); return; }
+          let panel = row.querySelector(".admin-results"); if (!panel) { panel = document.createElement("div"); panel.className = "admin-results"; row.append(panel); }
+          panel.replaceChildren();
+          const intro = document.createElement("p"); intro.textContent = `Групповой результат · ${payload.result.expertCount} завершённых анкет · Kendall W: ${payload.result.kendallW == null ? "н/д" : payload.result.kendallW.toFixed(3)}`; panel.append(intro);
+          const groupTable = document.createElement("table"); groupTable.innerHTML = "<thead><tr><th>Место</th><th>Объект</th><th>Средний балл</th><th>Разброс (min–max)</th></tr></thead>";
+          const tbody = document.createElement("tbody");
+          for (const result of payload.result.alternatives) { const tr = document.createElement("tr"); for (const value of [`${result.rank}`, result.title, Number(result.score).toFixed(4), `${Number(result.min).toFixed(4)}–${Number(result.max).toFixed(4)}`]) { const td = document.createElement("td"); td.textContent = value; tr.append(td); } tbody.append(tr); }
+          groupTable.append(tbody); panel.append(groupTable);
+          renderColumnChart(panel, payload.result.alternatives, "Столбчатая диаграмма группового результата");
+          const groupExport = document.createElement("button"); groupExport.type = "button"; groupExport.textContent = "Скачать общий CSV"; groupExport.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-group.csv`, resultCsvRows(payload.result))); panel.append(groupExport);
+          const fullExport = document.createElement("button"); fullExport.type = "button"; fullExport.textContent = "Скачать полный отчёт: группа и все эксперты";
+          fullExport.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-full-report.csv`, fullResearchCsvRows(payload))); panel.append(fullExport);
+          const expertHeading = document.createElement("h4"); expertHeading.textContent = "Индивидуальные результаты экспертов"; panel.append(expertHeading);
+          for (const expert of payload.individuals ?? []) {
+            const expertDetails = document.createElement("details"); expertDetails.className = "individual-result";
+            const expertSummary = document.createElement("summary"); expertSummary.textContent = `${expert.displayName} · ${expert.login}`; expertDetails.append(expertSummary);
+            const expertTable = document.createElement("table"); expertTable.innerHTML = "<thead><tr><th>Место</th><th>Объект</th><th>Индивидуальный балл</th></tr></thead>";
+            const expertBody = document.createElement("tbody");
+            for (const result of expert.result.alternatives) { const tr = document.createElement("tr"); for (const value of [`${result.rank}`, result.title, Number(result.score).toFixed(4)]) { const td = document.createElement("td"); td.textContent = value; tr.append(td); } expertBody.append(tr); }
+            expertTable.append(expertBody); expertDetails.append(expertTable);
+            renderColumnChart(expertDetails, expert.result.alternatives, "Индивидуальный рейтинг объектов");
+            const weights = document.createElement("p"); weights.textContent = `Веса критериев: ${expert.result.criterionWeights.map((c) => `${c.title} — ${Number(c.weight).toFixed(4)}`).join("; ")}`; expertDetails.append(weights);
+            const exportOne = document.createElement("button"); exportOne.type = "button"; exportOne.textContent = "Скачать CSV эксперта";
+            exportOne.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-${expert.login}.csv`, resultCsvRows({ criterionWeights: expert.result.criterionWeights, alternatives: expert.result.alternatives })));
+            expertDetails.append(exportOne); panel.append(expertDetails);
+          }
+          showDashboardMessage("Показан групповой и индивидуальные результаты; для каждого можно скачать отдельный CSV.");
+        } catch (error) { showDashboardMessage(error.message, true); }
+      });
+      row.append(report);
     }
+    const remove = document.createElement("button"); remove.type = "button"; remove.className = "danger-button"; remove.textContent = "Удалить исследование";
+    remove.addEventListener("click", async () => {
+      if (!confirm(`Безвозвратно удалить исследование «${item.title}», все ответы, расчёты и загруженные изображения? Это действие нельзя отменить.`)) return;
+      try { await api(`/api/researches/${item.id}`, { method: "DELETE" }); showDashboardMessage("Исследование и связанные с ним данные удалены."); await loadAdminLists(); }
+      catch (error) { showDashboardMessage(error.message, true); }
+    });
+    row.append(remove);
     list.append(row);
   }
 }
+
+function renderResearchExpertChecklist(experts) {
+  const container = document.querySelector("#research-expert-checklist"); container.replaceChildren();
+  const active = experts.filter((expert) => expert.is_active && expert.workspace_active);
+  if (!active.length) { const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = "Подходящие эксперты не найдены."; container.append(empty); }
+  for (const expert of active) {
+    researchExpertDirectory.set(expert.id, expert);
+    const label = document.createElement("label"); label.className = "expert-check-row";
+    const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.checked = selectedResearchExpertIds.has(expert.id);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedResearchExpertIds.add(expert.id); else selectedResearchExpertIds.delete(expert.id);
+      renderSelectedResearchExperts();
+    });
+    const text = document.createElement("span"); text.textContent = `${expert.display_name} · ${expert.login}`;
+    label.append(checkbox, text); container.append(label);
+  }
+  renderSelectedResearchExperts();
+}
+
+function renderSelectedResearchExperts() {
+  const container = document.querySelector("#research-expert-selected"); container.replaceChildren();
+  document.querySelector("#research-expert-count").textContent = `Выбрано экспертов: ${selectedResearchExpertIds.size}`;
+  for (const id of selectedResearchExpertIds) {
+    const expert = researchExpertDirectory.get(id); if (!expert) continue;
+    const chip = document.createElement("button"); chip.type = "button"; chip.className = "expert-chip"; chip.textContent = `× ${expert.display_name}`; chip.title = `Убрать ${expert.display_name}`;
+    chip.addEventListener("click", () => { selectedResearchExpertIds.delete(id); renderSelectedResearchExperts(); renderResearchExpertChecklist([...researchExpertDirectory.values()]); });
+    container.append(chip);
+  }
+}
+
+function renderExpertDirectory(experts) {
+  const container = document.querySelector("#expert-list"); container.replaceChildren();
+  if (!experts.length) { const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = "Эксперты не найдены."; container.append(empty); return; }
+  for (const expert of experts) {
+    const row = document.createElement("article"); row.className = "directory-row";
+    const info = document.createElement("div");
+    const name = document.createElement("strong"); name.textContent = expert.display_name;
+    const meta = document.createElement("span"); meta.textContent = `${expert.login}${expert.workspace_active ? "" : " · удалён из рабочего пространства"}${expert.is_active ? "" : " · учётная запись отключена"}`;
+    info.append(name, meta); row.append(info);
+    if (expert.workspace_active) {
+      const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Изменить";
+      edit.addEventListener("click", () => { const form = document.querySelector("#expert-edit-form"); form.elements.id.value = expert.id; form.elements.login.value = expert.login; form.elements.displayName.value = expert.display_name; document.querySelector("#expert-edit-dialog").showModal(); });
+      const remove = document.createElement("button"); remove.type = "button"; remove.textContent = "Удалить"; remove.className = "danger-button";
+      remove.addEventListener("click", async () => {
+        if (!confirm(`Исключить эксперта «${expert.display_name}» из рабочего пространства? Исторические результаты сохранятся, незавершённое назначение будет закрыто.`)) return;
+        try { await api(`/api/workspaces/${activeWorkspaceId}/experts/${expert.id}`, { method: "DELETE" }); showDashboardMessage("Эксперт исключён; история оценок сохранена."); await loadAdminLists(); }
+        catch (error) { showDashboardMessage(error.message, true); }
+      });
+      row.append(edit, remove);
+    }
+    container.append(row);
+  }
+}
+
+let expertSearchTimer = null;
+document.querySelector("#expert-search").addEventListener("input", (event) => {
+  clearTimeout(expertSearchTimer);
+  const query = event.currentTarget.value.trim();
+  expertSearchTimer = setTimeout(async () => {
+    try { const result = await api(`/api/workspaces/${activeWorkspaceId}/experts?q=${encodeURIComponent(query)}`); renderExpertDirectory(result.experts); }
+    catch (error) { showDashboardMessage(error.message, true); }
+  }, 250);
+});
+
+let assignmentExpertSearchTimer = null;
+document.querySelector("#research-expert-search").addEventListener("input", (event) => {
+  clearTimeout(assignmentExpertSearchTimer);
+  const query = event.currentTarget.value.trim();
+  assignmentExpertSearchTimer = setTimeout(async () => {
+    try { const result = await api(`/api/workspaces/${activeWorkspaceId}/experts?q=${encodeURIComponent(query)}`); renderResearchExpertChecklist(result.experts); }
+    catch (error) { showDashboardMessage(error.message, true); }
+  }, 250);
+});
+
+document.querySelector("#expert-edit-form").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = new FormData(event.currentTarget);
+  try {
+    await api(`/api/workspaces/${activeWorkspaceId}/experts/${form.get("id")}`, { method: "PATCH", body: JSON.stringify({ login: form.get("login"), displayName: form.get("displayName") }) });
+    document.querySelector("#expert-edit-dialog").close(); showDashboardMessage("Данные эксперта обновлены."); await loadAdminLists();
+  } catch (error) { showDashboardMessage(error.message, true); }
+});
+document.querySelector("#cancel-expert-edit").addEventListener("click", () => document.querySelector("#expert-edit-dialog").close());
 
 async function openResearchEditor(researchId, title) {
   try {
@@ -177,6 +352,38 @@ async function loadExpertAssignments() {
   }
 }
 
+const saatySliderValues = [1/9, 1/8, 1/7, 1/6, 1/5, 1/4, 1/3, 1/2, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const formatSaaty = (value) => value < 1 ? `1/${Math.round(1 / value)}` : String(value);
+
+function makeRatingControl(question, responses, editable) {
+  const row = document.createElement("div"); row.className = "criterion-rating-row";
+  const label = document.createElement("label"); label.textContent = question.groupTitle;
+  const wrapper = document.createElement("div"); wrapper.className = "rating-control";
+  const low = document.createElement("span"); low.textContent = "1 · не соответствует";
+  const slider = document.createElement("input"); slider.type = "range"; slider.min = "1"; slider.max = "7"; slider.step = "1"; slider.value = String(responses[question.key] ?? 4); slider.dataset.responseKey = question.key; slider.dataset.kind = "rating"; slider.dataset.answered = question.key in responses ? "1" : "0"; slider.disabled = !editable;
+  slider.setAttribute("aria-label", `${question.itemTitle}, критерий: ${question.groupTitle}, оценка от 1 до 7`);
+  const value = document.createElement("output"); value.className = "rating-value"; value.textContent = question.key in responses ? String(responses[question.key]) : "—";
+  slider.addEventListener("input", () => { slider.dataset.answered = "1"; value.textContent = slider.value; scheduleDraftSave(); });
+  const high = document.createElement("span"); high.textContent = "7 · полностью соответствует";
+  wrapper.append(low, slider, high, value); row.append(label, wrapper); return row;
+}
+
+function makePairwiseSlider(question, responses, editable) {
+  const wrapper = document.createElement("div"); wrapper.className = "pairwise-slider-wrap";
+  const labels = document.createElement("div"); labels.className = "pairwise-slider-labels";
+  const second = document.createElement("span"); second.textContent = `Второй критерий важнее · 1/9`;
+  const equal = document.createElement("span"); equal.textContent = "Равная важность · 1";
+  const first = document.createElement("span"); first.textContent = "Первый критерий важнее · 9";
+  labels.append(second, equal, first);
+  const slider = document.createElement("input"); slider.type = "range"; slider.min = "0"; slider.max = "16"; slider.step = "1";
+  slider.setAttribute("aria-label", `Сравнение критериев: ${question.firstTitle} и ${question.secondTitle}`);
+  const savedIndex = saatySliderValues.findIndex((value) => value === responses[question.key]);
+  slider.value = String(savedIndex >= 0 ? savedIndex : 8); slider.dataset.responseKey = question.key; slider.dataset.kind = "pairwise-slider"; slider.dataset.answered = "1"; slider.disabled = !editable;
+  const output = document.createElement("output"); output.className = "pairwise-value"; output.textContent = question.key in responses ? formatSaaty(responses[question.key]) : "1";
+  slider.addEventListener("input", () => { slider.dataset.answered = "1"; output.textContent = formatSaaty(saatySliderValues[Number(slider.value)]); scheduleDraftSave(); });
+  wrapper.append(labels, slider, output); return wrapper;
+}
+
 async function openAssessment(assignmentId) {
   try {
     if (activeAssignmentId && activeAssignmentId !== assignmentId && saveTimer) {
@@ -191,22 +398,67 @@ async function openAssessment(assignmentId) {
     status.classList.remove("error");
     status.textContent = data.submitted ? "Анкета отправлена. Ответы доступны только для просмотра." : data.status === "closed" ? "Срок завершён. Можно просмотреть сохранённые ответы." : data.status === "scheduled" ? "Оценивание ещё не началось." : `Ответов: ${Object.keys(data.responses).length} из ${data.questions.length}. Изменения сохраняются в черновик.`;
     const container = document.querySelector("#assessment-questions"); container.replaceChildren();
-    const saatyOptions = [[1/9,"Вторая значительно важнее — 1/9"],[1/8,"Промежуточное значение — 1/8"],[1/7,"Вторая очень важнее — 1/7"],[1/6,"Промежуточное значение — 1/6"],[1/5,"Вторая сильно важнее — 1/5"],[1/4,"Промежуточное значение — 1/4"],[1/3,"Вторая умеренно важнее — 1/3"],[1/2,"Промежуточное значение — 1/2"],[1,"Одинаковая важность — 1"],[2,"Первая умеренно важнее — 2"],[3,"Первая умеренно важнее — 3"],[4,"Промежуточное значение — 4"],[5,"Первая сильно важнее — 5"],[6,"Промежуточное значение — 6"],[7,"Первая очень важнее — 7"],[8,"Промежуточное значение — 8"],[9,"Первая значительно важнее — 9"]];
-    for (const [index, question] of data.questions.entries()) {
-      const card = document.createElement("article"); card.className = "question-card";
-      const context = document.createElement("p"); context.className = "question-context"; context.textContent = question.groupTitle;
-      const heading = document.createElement("h4"); heading.textContent = question.type === "rating" ? question.itemTitle : `${question.firstTitle}  ↔  ${question.secondTitle}`;
-      card.append(context, heading);
-      if (question.type === "rating") {
-        if (question.itemImageUrl) { const image = document.createElement("img"); image.className = "question-image"; image.src = question.itemImageUrl; image.alt = question.itemTitle; image.loading = "lazy"; card.append(image); }
-        const wrapper = document.createElement("div"); wrapper.className = "rating-control";
-        const low = document.createElement("span"); low.textContent = "1 · не соответствует";
-        const slider = document.createElement("input"); slider.type = "range"; slider.min = "1"; slider.max = "7"; slider.step = "1"; slider.value = String(data.responses[question.key] ?? 1); slider.dataset.responseKey = question.key; slider.dataset.kind = "rating"; slider.dataset.answered = question.key in data.responses ? "1" : "0"; slider.disabled = !assessmentEditable;
-        const value = document.createElement("output"); value.className = "rating-value"; value.textContent = question.key in data.responses ? String(data.responses[question.key]) : "—";
-        slider.addEventListener("input", () => { slider.dataset.answered = "1"; value.textContent = slider.value; scheduleDraftSave(); });
-        const high = document.createElement("span"); high.textContent = "7 · полностью соответствует";
-        wrapper.append(low, slider, high, value); card.append(wrapper);
-      } else {
+    const instructions = document.querySelector("#assessment-instructions");
+    instructions.textContent = "Оценивание проходит в два шага. Сначала сравните критерии между собой: для каждой пары укажите, какой критерий важнее. Здесь всегда используется шкала Саати 1/9–9, а центр 1 означает равную важность. Затем оцените объекты: выбранный администратором метод применяется только на этом шаге — попарные сравнения или шкала соответствия 1–7.";
+    const resultPanel = document.querySelector("#assessment-results"); resultPanel.replaceChildren(); resultPanel.hidden = !data.ownResult && !data.groupResult;
+    if (data.ownResult || data.groupResult) {
+      const heading = document.createElement("h3"); heading.textContent = "Результаты"; resultPanel.append(heading);
+      const renderTable = (title, rows, scoreKey = "score") => {
+        const label = document.createElement("h4"); label.textContent = title; resultPanel.append(label);
+        const table = document.createElement("table");
+        for (const [index, item] of rows.entries()) { const row = table.insertRow(); row.insertCell().textContent = String(index + 1); row.insertCell().textContent = item.title; row.insertCell().textContent = Number(item[scoreKey]).toFixed(4); row.insertCell().textContent = item.rank ? `Место ${item.rank}` : ""; }
+        resultPanel.append(table);
+        renderColumnChart(resultPanel, rows, `${title} — столбчатая диаграмма`);
+      };
+      if (data.ownResult) renderTable("Ваш рейтинг объектов", data.ownResult.alternatives);
+      if (data.ownResult?.comparisonMatrices?.some((matrix) => matrix.consistencyWarning)) { const warning = document.createElement("p"); warning.className = "auth-message"; warning.textContent = "В отдельных попарных матрицах обнаружена несогласованность (CR > 0,10). Результат сохранён; проверьте его вместе с администратором."; resultPanel.append(warning); }
+      if (data.groupResult) renderTable(`Общий результат экспертов · ${data.groupResult.expertCount} анкет · Kendall W: ${data.groupResult.kendallW == null ? "н/д" : data.groupResult.kendallW.toFixed(3)}`, data.groupResult.alternatives);
+      else if (data.ownResult) { const pending = document.createElement("p"); pending.textContent = "Общий результат появится, когда все эксперты отправят анкету или завершится срок оценивания."; resultPanel.append(pending); }
+    }
+    const makePhase = (title, help) => {
+      const phase = document.createElement("section"); phase.className = "assessment-phase";
+      const heading = document.createElement("h4"); heading.textContent = title;
+      const description = document.createElement("p"); description.className = "phase-help"; description.textContent = help;
+      const body = document.createElement("div"); body.className = "assessment-questions";
+      phase.append(heading, description, body); container.append(phase); return body;
+    };
+    const criterionQuestions = data.questions.filter((question) => question.type === "pairwise" && question.comparisonKind === "criteria");
+    const criteriaBody = makePhase("Шаг 1. Сравнение критериев", "Эти сравнения всегда выполняются по шкале Саати 1/9–9. Рейтинговая шкала 1–7 относится только к оценке объектов на следующем шаге.");
+    if (criterionQuestions.length) {
+      for (const question of criterionQuestions) {
+        const card = document.createElement("article"); card.className = "question-card";
+        const context = document.createElement("p"); context.className = "question-context"; context.textContent = question.groupTitle;
+        const heading = document.createElement("h4"); heading.textContent = `${question.firstTitle}  ↔  ${question.secondTitle}`;
+        card.append(context, heading, makePairwiseSlider(question, data.responses, assessmentEditable)); criteriaBody.append(card);
+      }
+    } else {
+      const empty = document.createElement("p"); empty.className = "list-empty"; empty.textContent = "У исследования один критерий, поэтому сравнивать критерии между собой не требуется."; criteriaBody.append(empty);
+    }
+
+    const alternativeQuestions = data.questions.filter((question) => question.type === "rating" || question.comparisonKind === "alternatives");
+    const alternativeHelp = data.assignment.alternative_method === "rating_1_7"
+      ? "Шаг 2. Оцените соответствие каждого объекта каждому конечному критерию от 1 (не соответствует) до 7 (полностью соответствует)."
+      : "Шаг 2. Для каждой пары объектов отметьте, какой объект предпочтительнее по показанному критерию; используется та же шкала Саати.";
+    const alternativesBody = makePhase("Шаг 2. Оценивание объектов", alternativeHelp);
+    if (data.assignment.alternative_method === "rating_1_7") {
+      const byAlternative = new Map();
+      for (const question of alternativeQuestions) {
+        if (!byAlternative.has(question.itemId)) byAlternative.set(question.itemId, []);
+        byAlternative.get(question.itemId).push(question);
+      }
+      for (const questions of byAlternative.values()) {
+        const firstQuestion = questions[0]; const card = document.createElement("article"); card.className = "question-card alternative-rating-card";
+        const heading = document.createElement("h4"); heading.textContent = firstQuestion.itemTitle; card.append(heading);
+        if (firstQuestion.itemImageUrl) { const image = document.createElement("img"); image.className = "question-image"; image.src = firstQuestion.itemImageUrl; image.alt = firstQuestion.itemTitle; image.loading = "lazy"; card.append(image); }
+        for (const question of questions) card.append(makeRatingControl(question, data.responses, assessmentEditable));
+        alternativesBody.append(card);
+      }
+    } else {
+      const saatyOptions = [[1/9,"Вторая значительно важнее — 1/9"],[1/8,"Промежуточное значение — 1/8"],[1/7,"Вторая очень важнее — 1/7"],[1/6,"Промежуточное значение — 1/6"],[1/5,"Вторая сильно важнее — 1/5"],[1/4,"Промежуточное значение — 1/4"],[1/3,"Вторая умеренно важнее — 1/3"],[1/2,"Промежуточное значение — 1/2"],[1,"Одинаковая важность — 1"],[2,"Первая умеренно важнее — 2"],[3,"Первая умеренно важнее — 3"],[4,"Промежуточное значение — 4"],[5,"Первая сильно важнее — 5"],[6,"Промежуточное значение — 6"],[7,"Первая очень важнее — 7"],[8,"Промежуточное значение — 8"],[9,"Первая значительно важнее — 9"]];
+      for (const question of alternativeQuestions) {
+        const card = document.createElement("article"); card.className = "question-card";
+        const context = document.createElement("p"); context.className = "question-context"; context.textContent = question.groupTitle;
+        const heading = document.createElement("h4"); heading.textContent = `${question.firstTitle}  ↔  ${question.secondTitle}`; card.append(context, heading);
         if (question.firstImageUrl || question.secondImageUrl) {
           const pair = document.createElement("div"); pair.className = "comparison-images";
           for (const [label, source] of [[question.firstTitle, question.firstImageUrl], [question.secondTitle, question.secondImageUrl]]) {
@@ -222,9 +474,8 @@ async function openAssessment(assignmentId) {
         const prompt = document.createElement("option"); prompt.value = ""; prompt.textContent = "Выберите относительную важность"; select.append(prompt);
         for (const [value, label] of saatyOptions) { const option = document.createElement("option"); option.value = String(value); option.textContent = label; select.append(option); }
         if (question.key in data.responses) select.value = String(data.responses[question.key]);
-        select.addEventListener("change", scheduleDraftSave); card.append(select);
+        select.addEventListener("change", scheduleDraftSave); card.append(select); alternativesBody.append(card);
       }
-      container.append(card);
     }
     document.querySelector("#save-assessment").hidden = !assessmentEditable;
     document.querySelector("#submit-assessment").hidden = !assessmentEditable;
@@ -238,7 +489,10 @@ function collectAssessmentResponses() {
   for (const control of document.querySelectorAll("[data-response-key]")) {
     if (control.dataset.kind === "rating" && control.dataset.answered !== "1") continue;
     if (control.dataset.kind === "pairwise" && !control.value) continue;
-    responses[control.dataset.responseKey] = control.dataset.kind === "rating" ? Number(control.value) : Number(control.value);
+    if (control.dataset.kind === "pairwise-slider" && control.dataset.answered !== "1") continue;
+    responses[control.dataset.responseKey] = control.dataset.kind === "pairwise-slider"
+      ? saatySliderValues[Number(control.value)]
+      : Number(control.value);
   }
   return responses;
 }
@@ -344,12 +598,15 @@ loginForm.addEventListener("submit", async (event) => {
 expertForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const form = new FormData(expertForm);
+  const button = expertForm.querySelector('button[type="submit"]');
+  button.disabled = true;
   try {
     await api(`/api/workspaces/${activeWorkspaceId}/experts`, { method: "POST", body: JSON.stringify({ login: form.get("login"), displayName: form.get("displayName"), ...(form.get("password") ? { password: form.get("password") } : {}) }) });
     expertForm.reset();
     showDashboardMessage("Эксперт добавлен.");
     await loadAdminLists();
   } catch (error) { showDashboardMessage(error.message, true); }
+  finally { button.disabled = false; }
 });
 
 researchForm.addEventListener("submit", async (event) => {
@@ -357,8 +614,10 @@ researchForm.addEventListener("submit", async (event) => {
   const form = new FormData(researchForm);
   const iso = (value) => value ? new Date(value).toISOString() : null;
   try {
-    await api(`/api/workspaces/${activeWorkspaceId}/researches`, { method: "POST", body: JSON.stringify({ title: form.get("title"), objective: form.get("objective"), method: form.get("method"), presentation: form.get("presentation"), timezone: form.get("timezone"), opensAt: iso(form.get("opensAt")), closesAt: iso(form.get("closesAt")), expertIds: form.getAll("expertIds") }) });
+    await api(`/api/workspaces/${activeWorkspaceId}/researches`, { method: "POST", body: JSON.stringify({ title: form.get("title"), objective: form.get("objective"), method: form.get("method"), presentation: form.get("presentation"), timezone: form.get("timezone"), opensAt: iso(form.get("opensAt")), closesAt: iso(form.get("closesAt")), expertIds: [...selectedResearchExpertIds] }) });
     researchForm.reset();
+    selectedResearchExpertIds.clear();
+    document.querySelector("#research-expert-search").value = "";
     document.querySelector("input[name=timezone]").value = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     showDashboardMessage("Черновик исследования создан.");
     await loadAdminLists();
@@ -455,6 +714,7 @@ document.querySelector("#submit-assessment").addEventListener("click", async () 
     for (const control of document.querySelectorAll("#assessment-questions [data-response-key]")) control.disabled = true;
     button.hidden = true; document.querySelector("#save-assessment").hidden = true;
     await loadExpertAssignments();
+    await openAssessment(activeAssignmentId);
   } catch (error) {
     const status = document.querySelector("#assessment-status"); status.classList.add("error"); status.textContent = error.message;
   } finally { button.disabled = false; }
@@ -465,3 +725,4 @@ document.querySelector("#close-assessment").addEventListener("click", async () =
   if (assessmentEditable && activeAssignmentId) { try { await saveAssessmentDraft(); } catch { return; } }
   document.querySelector("#assessment-panel").hidden = true; activeAssignmentId = null;
 });
+
