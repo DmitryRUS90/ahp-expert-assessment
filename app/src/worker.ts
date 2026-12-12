@@ -62,7 +62,8 @@ async function readJson(request: Request, maxBytes = 64 * 1024): Promise<unknown
 
 const encoder = new TextEncoder();
 const SESSION_SECONDS = 8 * 60 * 60;
-const PBKDF2_ITERATIONS = 210_000;
+// Production Workers reject PBKDF2 above 100 000 iterations; local wrangler does not enforce this.
+const PBKDF2_ITERATIONS = 100_000;
 
 function randomToken(bytes = 32): string {
   const data = crypto.getRandomValues(new Uint8Array(bytes));
