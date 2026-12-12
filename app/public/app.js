@@ -166,6 +166,19 @@ async function loadAdminLists() {
       });
       row.append(report);
     }
+    if (item.status === "closed") {
+      const archive = document.createElement("button"); archive.type = "button"; archive.textContent = "В архив";
+      archive.addEventListener("click", async () => {
+        try { await api(`/api/researches/${item.id}/archive`, { method: "POST", body: "{}" }); showDashboardMessage("Исследование перенесено в архив."); await loadAdminLists(); }
+        catch (error) { showDashboardMessage(error.message, true); }
+      });
+      row.append(archive);
+    }
+    if ((item.status === "active" || item.status === "scheduled") && item.has_answers) {
+      const note = document.createElement("p"); note.textContent = "Удаление недоступно: идёт оценивание и уже есть ответы экспертов."; row.append(note);
+      list.append(row);
+      continue;
+    }
     const remove = document.createElement("button"); remove.type = "button"; remove.className = "danger-button"; remove.textContent = "Удалить исследование";
     remove.addEventListener("click", async () => {
       if (!confirm(`Безвозвратно удалить исследование «${item.title}», все ответы, расчёты и загруженные изображения? Это действие нельзя отменить.`)) return;

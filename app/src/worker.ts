@@ -500,7 +500,9 @@ export default {
               (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id) AS expert_count,
               (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status = 'submitted') AS submitted_count,
               (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status IN ('invited','active')) AS pending_count,
-              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status IN ('expired_incomplete','closed_incomplete')) AS incomplete_count
+              (SELECT COUNT(*) FROM expert_assignments a WHERE a.research_id = r.id AND a.status IN ('expired_incomplete','closed_incomplete')) AS incomplete_count,
+              EXISTS (SELECT 1 FROM judgments j JOIN evaluation_sessions s ON s.id = j.evaluation_session_id
+                JOIN expert_assignments a ON a.id = s.assignment_id WHERE a.research_id = r.id) AS has_answers
             FROM researches r LEFT JOIN research_versions v ON v.research_id = r.id
               AND v.version_number = (SELECT MAX(v2.version_number) FROM research_versions v2 WHERE v2.research_id = r.id)
             WHERE r.workspace_id = ? ORDER BY r.updated_at DESC`).bind(workspaceId).all();
@@ -722,7 +724,11 @@ export default {
       const exportRows = await env.DB.prepare(`SELECT object_key FROM export_jobs WHERE calculation_run_id IN
         (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?) AND object_key IS NOT NULL`).bind(researchId).all<{ object_key: string }>();
       const now = new Date().toISOString();
-      await env.DB.batch([
+      const statements: D1Statement[] = [
+        // While experts are still answering, their work cannot be destroyed.
+        writeGuard(env, `SELECT 1 FROM researches r WHERE r.id = ? AND (r.status NOT IN ('active','scheduled') OR NOT EXISTS
+          (SELECT 1 FROM judgments j JOIN evaluation_sessions s ON s.id = j.evaluation_session_id
+           JOIN expert_assignments a ON a.id = s.assignment_id WHERE a.research_id = r.id))`, researchId),
         env.DB.prepare(`DELETE FROM export_jobs WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
         env.DB.prepare(`DELETE FROM calculation_inclusions WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
         env.DB.prepare(`DELETE FROM calculation_inputs WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
@@ -745,7 +751,12 @@ export default {
         env.DB.prepare("DELETE FROM research_versions WHERE research_id = ?").bind(researchId),
         env.DB.prepare("DELETE FROM researches WHERE id = ?").bind(researchId),
         auditStatement(env, research.workspace_id, String(user.id), "research.deleted", "research", researchId, { status: research.status }, now),
-      ]);
+      ];
+      try { await env.DB.batch(statements); }
+      catch (error) {
+        if (isGuardFailure(error)) return json({ error: "Идёт оценивание и уже есть ответы экспертов. Удалить исследование можно после его завершения." }, 409);
+        throw error;
+      }
       if (env.IMAGES) await Promise.all([...(imageRows.results ?? []).map((row) => env.IMAGES.delete(row.image_object_key).catch((error) => console.error("Research image cleanup failed", error))), ...(exportRows.results ?? []).map((row) => env.IMAGES.delete(row.object_key).catch((error) => console.error("Research export cleanup failed", error)))]);
       return json({ status: "deleted" });
     }
@@ -803,7 +814,7 @@ export default {
       } catch { return json({ error: "Не удалось получить изображение." }, 500); }
     }
 
-    const researchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})(?:\/(activate))?$/i);
+    const researchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})(?:\/(activate|archive))?$/i);
     if (researchRoute && ["GET", "PUT", "POST"].includes(request.method)) {
       const user = await currentUser(request, env);
       if (!user) return json({ error: "Требуется вход." }, 401);
@@ -826,6 +837,24 @@ export default {
         ]);
         return json({ research, nodes: nodes.results ?? [], assignments: assignments.results ?? [], alternatives: (alternatives.results ?? []).map((item) => ({ ...item, imageUrl: item.has_image ? `/api/researches/${researchId}/alternatives/${item.id}/image` : null })) });
       }
+      if (action === "archive" && request.method === "POST") {
+        const now = new Date().toISOString();
+        try {
+          await env.DB.batch([
+            // A finished study can be archived once its result is published (or there is nothing to calculate).
+            writeGuard(env, `SELECT 1 FROM researches r WHERE r.id = ? AND r.status = 'closed' AND (
+              EXISTS (SELECT 1 FROM publication_states ps WHERE ps.research_id = r.id AND ps.state = 'published')
+              OR NOT EXISTS (SELECT 1 FROM expert_assignments a WHERE a.research_id = r.id AND a.status = 'submitted'))`, researchId),
+            env.DB.prepare("UPDATE researches SET status = 'archived', updated_at = ? WHERE id = ?").bind(now, researchId),
+            auditStatement(env, String(research.workspace_id), String(user.id), "research.archived", "research", researchId, {}, now),
+          ]);
+        } catch (error) {
+          if (isGuardFailure(error)) return json({ error: "В архив можно перенести только завершённое исследование с готовым результатом." }, 409);
+          throw error;
+        }
+        return json({ status: "archived" });
+      }
+
       if (action === "activate" && request.method === "POST") {
         const closesAt = research.closes_at ? Date.parse(String(research.closes_at)) : NaN;
         if (research.status !== "draft") return json({ error: "Запустить можно только черновик." }, 409);
