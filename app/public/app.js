@@ -21,6 +21,9 @@ let activeResearchPresentation = "text";
 let activeAssignmentId = null;
 let assessmentEditable = false;
 let saveTimer = null;
+let saveChain = Promise.resolve();
+let sessionRevision = 0;
+let savedResponses = {};
 let alternativeDrafts = [];
 let selectedResearchExpertIds = new Set();
 let researchExpertDirectory = new Map();
@@ -28,7 +31,7 @@ let researchExpertDirectory = new Map();
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options, credentials: "same-origin", headers: { accept: "application/json", ...(options.body ? { "content-type": "application/json" } : {}), ...options.headers } });
   const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error || "Не удалось выполнить запрос.");
+  if (!response.ok) throw Object.assign(new Error(payload.error || "Не удалось выполнить запрос."), { status: response.status });
   return payload;
 }
 
@@ -395,8 +398,11 @@ async function openAssessment(assignmentId) {
       clearTimeout(saveTimer); saveTimer = null;
       await saveAssessmentDraft();
     }
+    await saveChain;
     const data = await api(`/api/my/assignments/${assignmentId}`);
     activeAssignmentId = assignmentId;
+    sessionRevision = data.revision;
+    savedResponses = { ...data.responses };
     assessmentEditable = data.editable;
     document.querySelector("#assessment-title").textContent = data.assignment.title;
     const status = document.querySelector("#assessment-status");
@@ -502,19 +508,35 @@ function collectAssessmentResponses() {
   return responses;
 }
 
-async function saveAssessmentDraft() {
+// Only answers changed in this tab are sent, together with the revision they were based on.
+async function performSave() {
   if (!assessmentEditable || !activeAssignmentId) return;
+  const assignmentId = activeAssignmentId;
+  const changed = Object.fromEntries(Object.entries(collectAssessmentResponses()).filter(([key, value]) => savedResponses[key] !== value));
+  if (!Object.keys(changed).length) return;
+  const result = await api(`/api/my/assignments/${assignmentId}/save`, { method: "POST", body: JSON.stringify({ baseRevision: sessionRevision, responses: changed }) });
+  if (assignmentId !== activeAssignmentId) return;
+  sessionRevision = result.revision;
+  Object.assign(savedResponses, changed);
+  const status = document.querySelector("#assessment-status");
+  status.classList.remove("error"); status.textContent = `Черновик сохранён · ${Object.keys(savedResponses).length} ответов.`;
+}
+
+async function showAssessmentError(error) {
+  // The server copy is newer than this tab: reload it instead of overwriting it.
+  if (error.status === 409) { clearTimeout(saveTimer); saveTimer = null; await openAssessment(activeAssignmentId); }
+  const status = document.querySelector("#assessment-status"); status.classList.add("error"); status.textContent = error.message;
+}
+
+async function saveAssessmentDraft() {
   const button = document.querySelector("#save-assessment");
   if (button) button.disabled = true;
-  try {
-    const result = await api(`/api/my/assignments/${activeAssignmentId}/save`, { method: "POST", body: JSON.stringify({ responses: collectAssessmentResponses() }) });
-    const status = document.querySelector("#assessment-status");
-    status.classList.remove("error"); status.textContent = `Черновик сохранён · ${Object.keys(collectAssessmentResponses()).length} ответов.`;
-    return result;
-  } catch (error) {
-    const status = document.querySelector("#assessment-status"); status.classList.add("error"); status.textContent = error.message;
-    throw error;
-  } finally { if (button) button.disabled = false; }
+  // Saves run one at a time, so each one is based on the revision returned by the previous one.
+  const run = saveChain.then(performSave);
+  saveChain = run.catch(() => {});
+  try { await run; }
+  catch (error) { await showAssessmentError(error); throw error; }
+  finally { if (button) button.disabled = false; }
 }
 
 function scheduleDraftSave() {
@@ -713,7 +735,7 @@ document.querySelector("#submit-assessment").addEventListener("click", async () 
   try {
     clearTimeout(saveTimer); saveTimer = null;
     await saveAssessmentDraft();
-    const result = await api(`/api/my/assignments/${activeAssignmentId}/submit`, { method: "POST", body: "{}" });
+    const result = await api(`/api/my/assignments/${activeAssignmentId}/submit`, { method: "POST", body: JSON.stringify({ baseRevision: sessionRevision }) });
     const status = document.querySelector("#assessment-status"); status.classList.remove("error"); status.textContent = `Анкета отправлена. Сохранено ответов: ${result.responseCount}.`;
     assessmentEditable = false;
     for (const control of document.querySelectorAll("#assessment-questions [data-response-key], #assessment-questions .equal-choice")) control.disabled = true;
@@ -721,7 +743,7 @@ document.querySelector("#submit-assessment").addEventListener("click", async () 
     await loadExpertAssignments();
     await openAssessment(activeAssignmentId);
   } catch (error) {
-    const status = document.querySelector("#assessment-status"); status.classList.add("error"); status.textContent = error.message;
+    await showAssessmentError(error);
   } finally { button.disabled = false; }
 });
 
