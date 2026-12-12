@@ -140,6 +140,9 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .pairwise-slider-labels span:last-child { text-align: right; }
 .pairwise-slider-wrap input { width: 100%; accent-color: #7dd8c2; }
 .pairwise-value { color: #edf2fb; font-weight: 700; text-align: center; }
+.pairwise-slider-wrap.unanswered input { opacity: .45; }
+.pairwise-slider-wrap.unanswered .pairwise-value { color: #ffcf7a; }
+.equal-choice { justify-self: center; padding: 6px 12px; font-size: 12px; }
 .pairwise-control { width: 100%; padding: 10px; border: 1px solid rgba(226, 236, 255, .2); border-radius: 9px; background: #101a2d; color: #edf2fb; font: inherit; }
 .question-image { display: block; width: min(100%, 560px); max-height: 420px; object-fit: contain; margin: 0 auto; border-radius: 10px; background: rgba(255,255,255,.04); }
 .comparison-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

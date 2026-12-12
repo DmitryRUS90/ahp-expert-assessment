@@ -378,10 +378,15 @@ function makePairwiseSlider(question, responses, editable) {
   const slider = document.createElement("input"); slider.type = "range"; slider.min = "0"; slider.max = "16"; slider.step = "1";
   slider.setAttribute("aria-label", `Сравнение критериев: ${question.firstTitle} и ${question.secondTitle}`);
   const savedIndex = saatySliderValues.findIndex((value) => value === responses[question.key]);
-  slider.value = String(savedIndex >= 0 ? savedIndex : 8); slider.dataset.responseKey = question.key; slider.dataset.kind = "pairwise-slider"; slider.dataset.answered = "1"; slider.disabled = !editable;
-  const output = document.createElement("output"); output.className = "pairwise-value"; output.textContent = question.key in responses ? formatSaaty(responses[question.key]) : "1";
-  slider.addEventListener("input", () => { slider.dataset.answered = "1"; output.textContent = formatSaaty(saatySliderValues[Number(slider.value)]); scheduleDraftSave(); });
-  wrapper.append(labels, slider, output); return wrapper;
+  slider.value = String(savedIndex >= 0 ? savedIndex : 8); slider.dataset.responseKey = question.key; slider.dataset.kind = "pairwise-slider"; slider.dataset.answered = savedIndex >= 0 ? "1" : "0"; slider.disabled = !editable;
+  const output = document.createElement("output"); output.className = "pairwise-value"; output.textContent = savedIndex >= 0 ? formatSaaty(responses[question.key]) : "не выбрано";
+  wrapper.classList.toggle("unanswered", savedIndex < 0);
+  const markAnswered = () => { slider.dataset.answered = "1"; wrapper.classList.remove("unanswered"); output.textContent = formatSaaty(saatySliderValues[Number(slider.value)]); scheduleDraftSave(); };
+  slider.addEventListener("input", markAnswered);
+  // A range input fires no event when the expert leaves it in the centre, so "equal" needs its own explicit control.
+  const equalChoice = document.createElement("button"); equalChoice.type = "button"; equalChoice.className = "secondary-button equal-choice"; equalChoice.textContent = "Выбрать «равная важность»"; equalChoice.disabled = !editable;
+  equalChoice.addEventListener("click", () => { slider.value = "8"; markAnswered(); });
+  wrapper.append(labels, slider, output, equalChoice); return wrapper;
 }
 
 async function openAssessment(assignmentId) {
@@ -399,7 +404,7 @@ async function openAssessment(assignmentId) {
     status.textContent = data.submitted ? "Анкета отправлена. Ответы доступны только для просмотра." : data.status === "closed" ? "Срок завершён. Можно просмотреть сохранённые ответы." : data.status === "scheduled" ? "Оценивание ещё не началось." : `Ответов: ${Object.keys(data.responses).length} из ${data.questions.length}. Изменения сохраняются в черновик.`;
     const container = document.querySelector("#assessment-questions"); container.replaceChildren();
     const instructions = document.querySelector("#assessment-instructions");
-    instructions.textContent = "Оценивание проходит в два шага. Сначала сравните критерии между собой: для каждой пары укажите, какой критерий важнее. Здесь всегда используется шкала Саати 1/9–9, а центр 1 означает равную важность. Затем оцените объекты: выбранный администратором метод применяется только на этом шаге — попарные сравнения или шкала соответствия 1–7.";
+    instructions.textContent = "Оценивание проходит в два шага. Сначала сравните критерии между собой: для каждой пары укажите, какой критерий важнее. Здесь всегда используется шкала Саати 1/9–9, а центр 1 означает равную важность. Сравнение, которое вы не выбрали, не считается ответом: передвиньте ползунок или нажмите «Выбрать „равная важность“». Затем оцените объекты: выбранный администратором метод применяется только на этом шаге — попарные сравнения или шкала соответствия 1–7.";
     const resultPanel = document.querySelector("#assessment-results"); resultPanel.replaceChildren(); resultPanel.hidden = !data.ownResult && !data.groupResult;
     if (data.ownResult || data.groupResult) {
       const heading = document.createElement("h3"); heading.textContent = "Результаты"; resultPanel.append(heading);
@@ -711,7 +716,7 @@ document.querySelector("#submit-assessment").addEventListener("click", async () 
     const result = await api(`/api/my/assignments/${activeAssignmentId}/submit`, { method: "POST", body: "{}" });
     const status = document.querySelector("#assessment-status"); status.classList.remove("error"); status.textContent = `Анкета отправлена. Сохранено ответов: ${result.responseCount}.`;
     assessmentEditable = false;
-    for (const control of document.querySelectorAll("#assessment-questions [data-response-key]")) control.disabled = true;
+    for (const control of document.querySelectorAll("#assessment-questions [data-response-key], #assessment-questions .equal-choice")) control.disabled = true;
     button.hidden = true; document.querySelector("#save-assessment").hidden = true;
     await loadExpertAssignments();
     await openAssessment(activeAssignmentId);
