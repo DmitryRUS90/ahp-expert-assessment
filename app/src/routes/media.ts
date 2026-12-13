@@ -1,0 +1,61 @@
+import { type Env } from "../env";
+import { json } from "../http";
+import { currentUser, safeImageExtension, sha256Base64 } from "../security";
+import { workspaceRole, auditStatement } from "../db";
+
+export async function mediaRoutes(request: Request, env: Env, url: URL): Promise<Response | null> {
+  const imageRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})\/alternatives\/([0-9a-f-]{32,36})\/image$/i);
+  if (imageRoute && ["GET", "POST"].includes(request.method)) {
+    const user = await currentUser(request, env);
+    if (!user) return json({ error: "Требуется вход." }, 401);
+    if (!env.IMAGES) return json({ error: "Хранилище изображений не настроено." }, 503);
+    const [, researchId, alternativeId] = imageRoute;
+    const media = await env.DB.prepare(`SELECT r.workspace_id, r.status AS research_status, v.id AS version_id,
+        a.title, a.image_object_key, a.image_content_type, a.image_size
+      FROM researches r JOIN research_versions v ON v.research_id = r.id
+        AND v.version_number = (SELECT MAX(v2.version_number) FROM research_versions v2 WHERE v2.research_id = r.id)
+      JOIN research_alternatives a ON a.research_version_id = v.id
+      WHERE r.id = ? AND a.id = ?`).bind(researchId, alternativeId).first<Record<string, unknown>>();
+    if (!media) return json({ error: "Изображение не найдено." }, 404);
+    const role = await workspaceRole(env, String(user.id), String(media.workspace_id));
+    if (request.method === "POST") {
+      if (role !== "admin") return json({ error: "Недостаточно прав." }, role ? 403 : 404);
+      if (media.research_status !== "draft") return json({ error: "Изображение можно менять только в черновике." }, 409);
+      const contentLength = Number(request.headers.get("content-length") ?? 0);
+      if (contentLength > 5 * 1024 * 1024 + 128 * 1024) return json({ error: "Размер файла превышает 5 МБ." }, 413);
+      try {
+        const form = await request.formData();
+        const file = form.get("image");
+        if (!(file instanceof File) || file.size < 1 || file.size > 5 * 1024 * 1024) return json({ error: "Загрузите изображение размером не более 5 МБ." }, 422);
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const extension = safeImageExtension(file.type, bytes);
+        if (!extension) return json({ error: "Поддерживаются только корректные изображения JPEG, PNG и WebP." }, 422);
+        const key = `research/${researchId}/alternatives/${alternativeId}/image`;
+        await env.IMAGES.put(key, bytes, { httpMetadata: { contentType: file.type }, customMetadata: { researchId, alternativeId } });
+        const now = new Date().toISOString();
+        await env.DB.batch([
+          env.DB.prepare(`UPDATE research_alternatives SET image_object_key = ?, image_content_type = ?, image_size = ?, image_sha256 = ?, updated_at = ? WHERE id = ? AND research_version_id = ?`)
+            .bind(key, file.type, bytes.byteLength, await sha256Base64(bytes), now, alternativeId, media.version_id),
+          auditStatement(env, String(media.workspace_id), String(user.id), "alternative.image_uploaded", "alternative", alternativeId, { contentType: file.type, size: bytes.byteLength }, now),
+        ]);
+        return json({ status: "uploaded", imageUrl: url.pathname, contentType: file.type, size: bytes.byteLength });
+      } catch { return json({ error: "Не удалось загрузить изображение." }, 500); }
+    }
+    const isAssignedExpert = await env.DB.prepare(`SELECT 1 AS allowed FROM expert_assignments a JOIN researches r ON r.id = a.research_id
+      JOIN workspace_memberships wm ON wm.workspace_id = r.workspace_id AND wm.user_id = a.expert_id AND wm.is_active = 1
+      WHERE a.research_id = ? AND a.research_version_id = ? AND a.expert_id = ? LIMIT 1`)
+      .bind(researchId, media.version_id, user.id).first();
+    if (role !== "admin" && (!isAssignedExpert || ["draft", "archived"].includes(String(media.research_status)))) return json({ error: "Изображение не найдено." }, 404);
+    if (!media.image_object_key) return json({ error: "Для этого объекта изображение ещё не загружено." }, 404);
+    try {
+      const object = await env.IMAGES.get(String(media.image_object_key));
+      if (!object) return json({ error: "Файл изображения не найден." }, 404);
+      const headers = new Headers({ "cache-control": "private, no-store", "x-content-type-options": "nosniff", "content-disposition": "inline" });
+      object.writeHttpMetadata(headers);
+      headers.set("content-type", String(media.image_content_type ?? object.httpMetadata?.contentType ?? "application/octet-stream"));
+      return new Response(object.body, { headers });
+    } catch { return json({ error: "Не удалось получить изображение." }, 500); }
+  }
+
+  return null;
+}
