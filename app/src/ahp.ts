@@ -319,7 +319,7 @@ export function calculateHierarchyPriority(
   const localPriorities = (kind: ComparisonKind, parent: CalculationNode, elements: CalculationNode[]): number[] => {
     if (elements.length === 1) return [1];
     const matrix = Array.from({ length: elements.length }, (_, i) =>
-      Array.from({ length: elements.length }, (_, j) => i === j ? 1 : 0),
+      Array.from({ length: elements.length }, (_, j): number => i === j ? 1 : 0),
     );
     for (let i = 0; i < elements.length; i += 1) for (let j = i + 1; j < elements.length; j += 1) {
       const key = `pairwise:${parent.id}:${elements[i].id}:${elements[j].id}`;
