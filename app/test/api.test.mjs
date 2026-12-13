@@ -171,3 +171,61 @@ describe("lifecycle", () => {
 test("wrong credentials are refused", async () => {
   assert.equal((await api.request("POST", "/api/auth/login", { body: { login: "admin", password: `${PASSWORD}x` } })).status, 401);
 });
+
+describe("passwords", () => {
+  const attempt = (login, password, ip) => api.request("POST", "/api/auth/login", { body: { login, password }, headers: ip ? { "cf-connecting-ip": ip } : {} });
+
+  test("repeated wrong passwords are throttled per login and address, including parallel ones", async () => {
+    const person = await api.expert();
+    const parallel = await Promise.all(Array.from({ length: 12 }, () => attempt(person.login, "wrong-password-1", "203.0.113.1")));
+    assert.equal(parallel.filter((response) => response.status === 401).length, 5);
+    assert.equal(parallel.filter((response) => response.status === 429).length, 7);
+    const blocked = await attempt(person.login.toUpperCase(), PASSWORD, "203.0.113.1");
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.headers.get("retry-after"), "900");
+    assert.equal((await attempt(person.login, PASSWORD, "203.0.113.2")).status, 200);
+  });
+
+  test("a successful sign-in resets the counter", async () => {
+    const person = await api.expert();
+    for (let round = 0; round < 3; round += 1) {
+      for (let i = 0; i < 4; i += 1) assert.equal((await attempt(person.login, "wrong-password-1", "203.0.113.3")).status, 401);
+      assert.equal((await attempt(person.login, PASSWORD, "203.0.113.3")).status, 200);
+    }
+  });
+
+  test("changing the password needs the current one and signs out other devices", async () => {
+    const person = await api.expert();
+    const other = await api.login(person.login);
+    const change = (body) => api.request("POST", "/api/auth/password", { cookie: person.cookie, body });
+    assert.equal((await change({ currentPassword: "wrong-password-1", newPassword: "another-password-1" })).status, 403);
+    assert.equal((await change({ currentPassword: PASSWORD, newPassword: "short" })).status, 422);
+    assert.equal((await change({ currentPassword: PASSWORD, newPassword: "another-password-1" })).status, 200);
+    assert.equal((await api.request("GET", "/api/auth/me", { cookie: person.cookie })).status, 200);
+    assert.equal((await api.request("GET", "/api/auth/me", { cookie: other })).status, 401);
+    assert.equal((await attempt(person.login, PASSWORD)).status, 401);
+    assert.equal((await attempt(person.login, "another-password-1")).status, 200);
+  });
+
+  test("a temporary password set by the administrator must be replaced before anything else", async () => {
+    const person = await api.expert();
+    const stranger = await api.expert();
+    const path = `/api/workspaces/${api.workspaceId}/experts/${person.id}/password`;
+    assert.equal((await api.request("POST", path, { cookie: stranger.cookie, body: { password: "temporary-password-1" } })).status, 404);
+    assert.equal((await api.request("POST", path, { cookie: api.admin, body: { password: "temporary-password-1" } })).status, 200);
+    assert.equal((await api.request("GET", "/api/auth/me", { cookie: person.cookie })).status, 401);
+    const cookie = await api.login(person.login, "temporary-password-1");
+    const locked = await api.request("GET", "/api/my/assignments", { cookie });
+    assert.equal(locked.status, 403);
+    assert.equal(locked.data.code, "password_change_required");
+    assert.equal((await api.request("POST", "/api/auth/password", { cookie, body: { currentPassword: "temporary-password-1", newPassword: "own-password-123" } })).status, 200);
+    assert.equal((await api.request("GET", "/api/my/assignments", { cookie })).status, 200);
+  });
+
+  test("the scheduled job keeps recent attempts", async () => {
+    const person = await api.expert();
+    for (let i = 0; i < 5; i += 1) await attempt(person.login, "wrong-password-1", "203.0.113.4");
+    await api.cron();
+    assert.equal((await attempt(person.login, PASSWORD, "203.0.113.4")).status, 429);
+  });
+});

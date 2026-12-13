@@ -55,7 +55,7 @@
       <section id="dashboard" class="dashboard" hidden aria-labelledby="dashboard-title">
         <div class="dashboard-heading">
           <div><p class="eyebrow">Рабочее пространство</p><h2 id="dashboard-title">Кабинет администратора</h2><p id="signed-in-as" class="auth-copy"></p></div>
-          <button id="logout-button" class="secondary-button" type="button">Выйти</button>
+          <div class="heading-actions"><button id="change-password-button" class="secondary-button" type="button">Сменить пароль</button><button id="logout-button" class="secondary-button" type="button">Выйти</button></div>
         </div>
         <p id="dashboard-message" class="auth-message" role="status" aria-live="polite"></p>
         <div class="admin-grid">
@@ -113,6 +113,27 @@
             <label>Логин<input name="login" required minlength="3" maxlength="120" /></label>
             <label>Имя<input name="displayName" required maxlength="120" /></label>
             <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-expert-edit">Отмена</button><button type="submit">Сохранить</button></div>
+          </form>
+        </dialog>
+        <dialog id="password-dialog" class="app-dialog">
+          <form id="password-form" class="stack-form">
+            <h3>Смена пароля</h3>
+            <p id="password-help" class="card-help"></p>
+            <label>Текущий пароль<input name="currentPassword" type="password" autocomplete="current-password" required maxlength="256" /></label>
+            <label>Новый пароль, не короче 12 символов<input name="newPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="256" /></label>
+            <label>Новый пароль ещё раз<input name="repeatPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="256" /></label>
+            <p id="password-message" class="auth-message error" role="status" aria-live="polite"></p>
+            <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-password">Отмена</button><button type="submit">Сменить пароль</button></div>
+          </form>
+        </dialog>
+        <dialog id="password-reset-dialog" class="app-dialog">
+          <form id="password-reset-form" class="stack-form">
+            <h3>Временный пароль эксперта</h3>
+            <p id="password-reset-help" class="card-help"></p>
+            <input name="id" type="hidden" />
+            <label>Временный пароль, не короче 12 символов<input name="password" type="text" autocomplete="off" required minlength="12" maxlength="256" /></label>
+            <p id="password-reset-message" class="auth-message error" role="status" aria-live="polite"></p>
+            <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-password-reset">Отмена</button><button type="submit">Задать пароль</button></div>
           </form>
         </dialog>
         <dialog id="research-edit-dialog" class="app-dialog">

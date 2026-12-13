@@ -49,6 +49,32 @@ export async function workspaceRoutes(request: Request, env: Env, url: URL): Pro
     return json({ status: "removed", historyRetained: true });
   }
 
+  const passwordResetRoute = url.pathname.match(/^\/api\/workspaces\/([0-9a-f-]{36})\/experts\/([0-9a-f-]{36})\/password$/i);
+  if (passwordResetRoute && request.method === "POST") {
+    const user = await currentUser(request, env);
+    if (!user) return json({ error: "Требуется вход." }, 401);
+    const [, workspaceId, expertId] = passwordResetRoute;
+    if (await workspaceRole(env, String(user.id), workspaceId) !== "admin") return json({ error: "Рабочее пространство не найдено." }, 404);
+    const account = await env.DB.prepare(`SELECT u.login, (SELECT COUNT(*) FROM workspace_memberships other WHERE other.user_id = u.id AND other.workspace_id <> m.workspace_id) AS elsewhere
+      FROM workspace_memberships m JOIN user_accounts u ON u.id = m.user_id WHERE m.workspace_id = ? AND m.user_id = ? AND m.role = 'expert' AND m.is_active = 1`)
+      .bind(workspaceId, expertId).first<{ login: string; elsewhere: number }>();
+    if (!account) return json({ error: "Эксперт не найден." }, 404);
+    // A shared account belongs to several workspaces: one administrator must not take it over.
+    if (Number(account.elsewhere)) return json({ error: "Учётная запись используется и в других рабочих пространствах: пароль может сменить только сам пользователь." }, 409);
+    let body: Record<string, unknown>;
+    try { body = await readJson(request, 8 * 1024) as Record<string, unknown>; }
+    catch (error) { return json({ error: error instanceof Error ? error.message : "Некорректный запрос." }, 422); }
+    if (!validPassword(body?.password)) return json({ error: "Временный пароль должен быть не короче 12 символов." }, 422);
+    const now = new Date().toISOString();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE user_accounts SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?").bind(await hashPassword(body.password), now, expertId),
+      env.DB.prepare("UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").bind(now, expertId),
+      env.DB.prepare("DELETE FROM login_attempts WHERE login_key = ?").bind(account.login.toLocaleLowerCase("ru-RU")),
+      auditStatement(env, workspaceId, String(user.id), "expert.password_reset", "user", expertId, {}, now),
+    ]);
+    return json({ status: "reset" });
+  }
+
   const workspaceRoute = url.pathname.match(/^\/api\/workspaces\/([0-9a-f-]{36})\/(experts|researches)$/i);
   if (workspaceRoute && ["GET", "POST"].includes(request.method)) {
     const user = await currentUser(request, env);

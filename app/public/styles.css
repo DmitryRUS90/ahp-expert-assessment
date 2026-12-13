@@ -46,6 +46,7 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .dashboard-heading { display: flex; justify-content: space-between; align-items: center; gap: 20px; padding: 25px 0 10px; }
 .dashboard-heading h2 { margin: 0; font-size: 25px; }
 .dashboard-heading .eyebrow { margin-bottom: 10px; }
+.heading-actions { display: flex; flex-wrap: wrap; gap: 9px; justify-content: flex-end; }
 .secondary-button { padding: 10px 15px; border: 1px solid rgba(226, 236, 255, .2); border-radius: 9px; background: transparent; color: #edf2fb; font: inherit; cursor: pointer; }
 .admin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
 .admin-card { padding: 24px; border: 1px solid rgba(226, 236, 255, .13); border-radius: 16px; background: rgba(22, 35, 57, .68); }

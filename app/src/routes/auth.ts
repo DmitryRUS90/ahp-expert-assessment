@@ -1,7 +1,8 @@
 import { type D1Result, type Env } from "../env";
 import { json, readJson } from "../http";
-import { SESSION_SECONDS, randomToken, digest, hashPassword, verifyPassword, sessionCookie, clearSessionCookie, validLogin, validPassword, currentUser, isLoopbackHost } from "../security";
-import { newId } from "../db";
+import { SESSION_SECONDS, randomToken, digest, hashPassword, verifyPassword, sessionCookie, clearSessionCookie, validLogin, validPassword, currentUser, isLoopbackHost, sessionToken, DUMMY_PASSWORD_HASH } from "../security";
+import { newId, auditStatement } from "../db";
+import { reserveAttempt, clearAttempts, tooManyAttempts } from "../throttle";
 import { AHPValidationError } from "../ahp";
 
 export async function authRoutes(request: Request, env: Env, url: URL): Promise<Response | null> {
@@ -49,9 +50,13 @@ export async function authRoutes(request: Request, env: Env, url: URL): Promise<
     try {
       const body = await readJson(request, 8 * 1024) as Record<string, unknown>;
       if (!validLogin(body.login) || typeof body.password !== "string" || body.password.length > 256) return json({ error: "Проверьте логин и пароль." }, 422);
+      const attempt = await reserveAttempt(env, request, body.login);
+      if (!attempt) return tooManyAttempts();
       const account = await env.DB.prepare("SELECT id, login, password_hash FROM user_accounts WHERE login = ? COLLATE NOCASE AND is_active = 1")
         .bind(body.login.trim()).first<{ id: string; login: string; password_hash: string }>();
-      if (!account || !(await verifyPassword(body.password, account.password_hash))) return json({ error: "Неверный логин или пароль." }, 401);
+      const matches = await verifyPassword(body.password, account?.password_hash ?? DUMMY_PASSWORD_HASH);
+      if (!account || !matches) return json({ error: "Неверный логин или пароль." }, 401);
+      await clearAttempts(env, attempt);
       const token = randomToken();
       const now = new Date();
       const expires = new Date(now.getTime() + SESSION_SECONDS * 1000).toISOString();
@@ -77,11 +82,36 @@ export async function authRoutes(request: Request, env: Env, url: URL): Promise<
   }
 
   if (url.pathname === "/api/auth/logout" && request.method === "POST") {
-    const raw = request.headers.get("cookie")?.split(";").map((part) => part.trim()).find((part) => part.startsWith("ahp_session="))?.slice("ahp_session=".length);
+    const raw = sessionToken(request);
     if (raw) await env.DB.prepare("UPDATE auth_sessions SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL").bind(new Date().toISOString(), await digest(raw)).run();
     const response = json({ status: "signed_out" });
     response.headers.append("set-cookie", clearSessionCookie());
     return response;
+  }
+
+  if (url.pathname === "/api/auth/password" && request.method === "POST") {
+    const user = await currentUser(request, env);
+    if (!user) return json({ error: "Требуется вход." }, 401);
+    let body: Record<string, unknown>;
+    try { body = await readJson(request, 8 * 1024) as Record<string, unknown>; }
+    catch (error) { return json({ error: error instanceof Error ? error.message : "Некорректный запрос." }, 422); }
+    const current = body?.currentPassword, next = body?.newPassword;
+    if (typeof current !== "string" || current.length > 256 || !validPassword(next)) return json({ error: "Укажите текущий пароль и новый пароль длиной не менее 12 символов." }, 422);
+    if (current === next) return json({ error: "Новый пароль должен отличаться от текущего." }, 422);
+    const attempt = await reserveAttempt(env, request, String(user.login));
+    if (!attempt) return tooManyAttempts();
+    const account = await env.DB.prepare("SELECT password_hash FROM user_accounts WHERE id = ?").bind(user.id).first<{ password_hash: string }>();
+    if (!account || !(await verifyPassword(current, account.password_hash))) return json({ error: "Текущий пароль указан неверно." }, 403);
+    await clearAttempts(env, attempt);
+    const now = new Date().toISOString();
+    const workspaces = await env.DB.prepare("SELECT workspace_id FROM workspace_memberships WHERE user_id = ?").bind(user.id).all<{ workspace_id: string }>();
+    await env.DB.batch([
+      env.DB.prepare("UPDATE user_accounts SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?").bind(await hashPassword(next), now, user.id),
+      // Every other device is signed out; this one stays.
+      env.DB.prepare("UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND token_hash <> ? AND revoked_at IS NULL").bind(now, user.id, await digest(sessionToken(request)!)),
+      ...(workspaces.results ?? []).map((row) => auditStatement(env, row.workspace_id, String(user.id), "user.password_changed", "user", String(user.id), {}, now)),
+    ]);
+    return json({ status: "changed" });
   }
 
   return null;

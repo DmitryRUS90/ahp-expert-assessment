@@ -52,8 +52,23 @@ export function validPassword(value: unknown): value is string {
   return typeof value === "string" && value.length >= 12 && value.length <= 256;
 }
 
-export async function currentUser(request: Request, env: Env): Promise<Record<string, unknown> | null> {
-  const raw = request.headers.get("cookie")?.split(";").map((part) => part.trim()).find((part) => part.startsWith("ahp_session="))?.slice("ahp_session=".length);
+// Checked against unknown logins too, so that response time does not reveal which accounts exist.
+export const DUMMY_PASSWORD_HASH = `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${"A".repeat(22)}==$${"A".repeat(43)}=`;
+
+export function sessionToken(request: Request): string | undefined {
+  return request.headers.get("cookie")?.split(";").map((part) => part.trim()).find((part) => part.startsWith("ahp_session="))?.slice("ahp_session=".length);
+}
+
+// One lookup per request: the router and the handler both need the user.
+const users = new WeakMap<Request, Promise<Record<string, unknown> | null>>();
+export function currentUser(request: Request, env: Env): Promise<Record<string, unknown> | null> {
+  let user = users.get(request);
+  if (!user) users.set(request, user = loadUser(request, env));
+  return user;
+}
+
+async function loadUser(request: Request, env: Env): Promise<Record<string, unknown> | null> {
+  const raw = sessionToken(request);
   if (!raw) return null;
   const tokenHash = await digest(raw);
   const now = new Date().toISOString();

@@ -25,6 +25,7 @@ let saveChain = Promise.resolve();
 let sessionRevision = 0;
 let savedResponses = {};
 let alternativeDrafts = [];
+let passwordChangeRequired = false;
 let selectedResearchExpertIds = new Set();
 let researchExpertDirectory = new Map();
 
@@ -266,7 +267,14 @@ function renderExpertDirectory(experts) {
         try { await api(`/api/workspaces/${activeWorkspaceId}/experts/${expert.id}`, { method: "DELETE" }); showDashboardMessage("Эксперт исключён; история оценок сохранена."); await loadAdminLists(); }
         catch (error) { showDashboardMessage(error.message, true); }
       });
-      row.append(edit, remove);
+      const reset = document.createElement("button"); reset.type = "button"; reset.textContent = "Пароль";
+      reset.addEventListener("click", () => {
+        const form = document.querySelector("#password-reset-form"); form.reset(); form.elements.id.value = expert.id;
+        document.querySelector("#password-reset-help").textContent = `Эксперт «${expert.display_name}» (${expert.login}) будет выведен из системы и при следующем входе задаст свой пароль. Передайте ему временный пароль безопасным способом.`;
+        document.querySelector("#password-reset-message").textContent = "";
+        document.querySelector("#password-reset-dialog").showModal();
+      });
+      row.append(edit, reset, remove);
     }
     container.append(row);
   }
@@ -672,6 +680,12 @@ async function loadAccount() {
     bootstrapPanel.hidden = true;
     dashboard.hidden = false;
     document.querySelector("#signed-in-as").textContent = `Вы вошли как ${result.user.displayName} (${result.user.login}).`;
+    passwordChangeRequired = Boolean(result.user.mustChangePassword);
+    if (passwordChangeRequired) {
+      adminGrid.hidden = researchListCard.hidden = expertHome.hidden = true;
+      openPasswordDialog();
+      return true;
+    }
     const adminWorkspace = result.workspaces.find((space) => space.role === "admin");
     adminGrid.hidden = !adminWorkspace;
     researchListCard.hidden = !adminWorkspace;
@@ -771,8 +785,52 @@ researchForm.addEventListener("submit", async (event) => {
   } catch (error) { showDashboardMessage(error.message, true); }
 });
 
-document.querySelector("#logout-button").addEventListener("click", async () => {
+const passwordDialog = document.querySelector("#password-dialog");
+const passwordForm = document.querySelector("#password-form");
+
+function openPasswordDialog() {
+  passwordForm.reset();
+  document.querySelector("#password-message").textContent = "";
+  document.querySelector("#password-help").textContent = passwordChangeRequired
+    ? "Вам выдан временный пароль. Задайте свой, чтобы продолжить работу."
+    : "После смены пароля вход на других устройствах будет завершён.";
+  document.querySelector("#cancel-password").textContent = passwordChangeRequired ? "Выйти" : "Отмена";
+  passwordDialog.showModal();
+}
+
+async function signOut() {
   try { await api("/api/auth/logout", { method: "POST", body: "{}" }); } finally { location.reload(); }
+}
+
+document.querySelector("#change-password-button").addEventListener("click", openPasswordDialog);
+passwordDialog.addEventListener("cancel", (event) => { if (passwordChangeRequired) event.preventDefault(); });
+document.querySelector("#cancel-password").addEventListener("click", () => { if (passwordChangeRequired) signOut(); else passwordDialog.close(); });
+passwordForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(passwordForm);
+  const message = document.querySelector("#password-message");
+  if (form.get("newPassword") !== form.get("repeatPassword")) { message.textContent = "Новый пароль и повтор не совпадают."; return; }
+  try {
+    await api("/api/auth/password", { method: "POST", body: JSON.stringify({ currentPassword: form.get("currentPassword"), newPassword: form.get("newPassword") }) });
+    const wasRequired = passwordChangeRequired;
+    passwordChangeRequired = false;
+    passwordDialog.close();
+    if (wasRequired) await loadAccount();
+    showDashboardMessage("Пароль изменён.");
+  } catch (error) { message.textContent = error.message; }
+});
+
+document.querySelector("#password-reset-form").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = new FormData(event.currentTarget);
+  try {
+    await api(`/api/workspaces/${activeWorkspaceId}/experts/${form.get("id")}/password`, { method: "POST", body: JSON.stringify({ password: form.get("password") }) });
+    document.querySelector("#password-reset-dialog").close(); showDashboardMessage("Временный пароль задан.");
+  } catch (error) { document.querySelector("#password-reset-message").textContent = error.message; }
+});
+document.querySelector("#cancel-password-reset").addEventListener("click", () => document.querySelector("#password-reset-dialog").close());
+
+document.querySelector("#logout-button").addEventListener("click", async () => {
+  await signOut();
 });
 
 const accountReady = await loadAccount();

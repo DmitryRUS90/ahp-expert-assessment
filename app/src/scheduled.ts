@@ -1,9 +1,11 @@
 import { type Env } from "./env";
 import { calculateResearch } from "./calculation";
+import { THROTTLE_WINDOW_MS } from "./throttle";
 
 export async function runScheduled(env: Env): Promise<void> {
   const now = new Date().toISOString();
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM login_attempts WHERE created_at <= ?").bind(new Date(Date.parse(now) - THROTTLE_WINDOW_MS).toISOString()),
     env.DB.prepare("UPDATE researches SET status = 'active', updated_at = ? WHERE status = 'scheduled' AND opens_at IS NOT NULL AND opens_at <= ? AND (closes_at IS NULL OR closes_at > ?)").bind(now, now, now),
     env.DB.prepare("UPDATE researches SET status = 'closed', updated_at = ? WHERE status IN ('active','scheduled') AND closes_at IS NOT NULL AND closes_at <= ?").bind(now, now),
     env.DB.prepare(`UPDATE expert_assignments SET status = 'expired_incomplete', closed_at = ? WHERE status IN ('invited','active')

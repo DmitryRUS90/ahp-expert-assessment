@@ -1,3 +1,4 @@
+import { currentUser } from "./security";
 import { type Env } from "./env";
 import { json } from "./http";
 import { runScheduled } from "./scheduled";
@@ -15,6 +16,10 @@ export default {
   },
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    // With a temporary password nothing but signing in, signing out and changing it is allowed.
+    if (url.pathname.startsWith("/api/") && !/^\/api\/(auth|setup)\/|^\/api\/health$/.test(url.pathname) && (await currentUser(request, env))?.must_change_password) {
+      return json({ error: "Сначала смените временный пароль.", code: "password_change_required" }, 403);
+    }
     for (const handle of [systemRoutes, authRoutes, workspaceRoutes, assignmentRoutes, resultRoutes, researchRoutes, mediaRoutes]) {
       const response = await handle(request, env, url);
       if (response) return response;
