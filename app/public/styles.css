@@ -123,7 +123,13 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
 .assessment-phase > .assessment-questions { margin-top: 13px; }
 .assessment-results { margin: 20px 0; padding: 18px; border-radius: 12px; background: rgba(18, 38, 55, .8); }
 .assessment-results table { width: 100%; border-collapse: collapse; }
-.assessment-results td { padding: 8px; border-bottom: 1px solid rgba(226,236,255,.12); }
+.assessment-results td, .assessment-results th { padding: 8px; border-bottom: 1px solid rgba(226,236,255,.12); text-align: left; }
+.assessment-consistency { display: grid; gap: 8px; margin: 0 0 18px; padding: 16px; border-radius: 12px; background: rgba(18, 38, 55, .8); font-size: 13px; line-height: 1.6; }
+.assessment-consistency[hidden] { display: none; }
+.assessment-consistency h4, .assessment-consistency p { margin: 0; }
+.consistency-warning { color: #ffcf7a; }
+.consistency-ok { color: #b6c4d9; }
+.consistency-jump { padding: 3px 10px; font-size: 12px; }
 .assessment-questions { display: grid; gap: 12px; margin: 18px 0; }
 .question-card { display: grid; gap: 10px; padding: 16px; border-radius: 12px; background: rgba(16, 26, 45, .72); }
 .question-card h4 { margin: 0; font-size: 15px; font-weight: 600; }

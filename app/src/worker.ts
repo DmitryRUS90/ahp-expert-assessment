@@ -1,4 +1,4 @@
-import { AHPValidationError, analyzePairwiseMatrix, calculateHierarchyPriority, summarizeIndividualResults, type CalculationNode, type IndividualHierarchyResult } from "./ahp";
+import { AHPValidationError, analyzePairwiseMatrix, calculateHierarchyPriority, consistencyReport, summarizeIndividualResults, type CalculationNode, type IndividualHierarchyResult } from "./ahp";
 
 interface AssetsBinding {
   fetch(request: Request): Promise<Response>;
@@ -207,6 +207,9 @@ function questionnaireGuard(env: Env, sessionId: string, revision: number, now: 
     WHERE s.id = ? AND s.revision = ? AND s.status IN ('not_started','draft','reopened') AND a.status IN ('invited','active')
     AND r.status IN ('active','scheduled') AND (a.deadline_at IS NULL OR a.deadline_at > ?) AND (r.closes_at IS NULL OR r.closes_at > ?)`, sessionId, revision, now, now);
 }
+
+// 2 500 questions (the activation limit) with three UUIDs per key come to about 360 KB.
+const MAX_ANSWERS_BYTES = 512 * 1024;
 
 const REVISION_CONFLICT = "Анкета изменилась в другой вкладке или на другом устройстве либо уже закрыта. Показаны сохранённые ответы: проверьте их и повторите изменение.";
 
@@ -599,7 +602,7 @@ export default {
         const ownResult = existingSession?.status === "submitted" ? await env.DB.prepare(`SELECT ir.result_json FROM individual_results ir JOIN calculation_runs cr ON cr.id = ir.calculation_run_id
           WHERE ir.assignment_id = ? AND cr.research_version_id = ? AND cr.status = 'completed' ORDER BY cr.completed_at DESC LIMIT 1`).bind(assignmentId, assignment.version_id).first<{ result_json: string }>() : null;
         const groupResult = await env.DB.prepare(`SELECT ps.state, gr.result_json FROM publication_states ps LEFT JOIN group_results gr ON gr.calculation_run_id = ps.calculation_run_id WHERE ps.research_id = ?`).bind(assignment.research_id).first<{ state: string; result_json: string | null }>();
-        return json({ assignment, status: window.status, deadline: window.deadline, editable: window.status === "open" && writableAssignment, submitted: assignment.assignment_status === "submitted" || existingSession?.status === "submitted", session: existingSession, revision: existingSession?.revision ?? 0, questions, responses,
+        return json({ assignment, status: window.status, deadline: window.deadline, editable: window.status === "open" && writableAssignment, submitted: assignment.assignment_status === "submitted" || existingSession?.status === "submitted", session: existingSession, revision: existingSession?.revision ?? 0, questions, responses, consistency: consistencyReport(nodes, String(assignment.alternative_method) as "pairwise" | "rating_1_7", responses),
           ownResult: ownResult ? JSON.parse(ownResult.result_json) : null, groupResult: groupResult?.state === "published" && groupResult.result_json ? JSON.parse(groupResult.result_json) : null,
           groupResultPending: groupResult?.state !== "published" });
       }
@@ -610,7 +613,7 @@ export default {
         if (!["invited", "active"].includes(String(assignment.assignment_status))) return json({ error: "Назначение закрыто для изменений." }, 423);
         if (!questions.length) return json({ error: "В исследовании ещё нет вопросов для оценивания." }, 409);
         let body: Record<string, unknown>;
-        try { body = await readJson(request, 256 * 1024) as Record<string, unknown>; }
+        try { body = await readJson(request, MAX_ANSWERS_BYTES) as Record<string, unknown>; }
         catch (error) { return json({ error: error instanceof Error ? error.message : "Некорректный запрос." }, 422); }
         const baseRevision = body?.baseRevision;
         if (typeof baseRevision !== "number" || !Number.isInteger(baseRevision) || baseRevision < 0) {
@@ -662,7 +665,11 @@ export default {
             if (isGuardFailure(error)) return json({ error: REVISION_CONFLICT }, 409);
             throw error;
           }
-          return json({ status: "saved", savedAt: now, sessionId: session.id, revision: baseRevision + 1 });
+          const stored = await env.DB.prepare("SELECT response_key, payload_json FROM judgments WHERE evaluation_session_id = ?")
+            .bind(session.id).all<{ response_key: string; payload_json: string }>();
+          const answers = Object.fromEntries((stored.results ?? []).map((row) => [row.response_key, Number(JSON.parse(row.payload_json).value)]));
+          return json({ status: "saved", savedAt: now, sessionId: session.id, revision: baseRevision + 1,
+            consistency: consistencyReport(nodes, String(assignment.alternative_method) as "pairwise" | "rating_1_7", answers) });
         }
 
         if (action === "submit") {
@@ -815,7 +822,7 @@ export default {
     }
 
     const researchRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})(?:\/(activate|archive))?$/i);
-    if (researchRoute && ["GET", "PUT", "POST"].includes(request.method)) {
+    if (researchRoute && ["GET", "PUT", "POST", "PATCH"].includes(request.method)) {
       const user = await currentUser(request, env);
       if (!user) return json({ error: "Требуется вход." }, 401);
       const [, researchId, action] = researchRoute;
@@ -830,7 +837,7 @@ export default {
         const [nodes, assignments, alternatives] = await Promise.all([
           env.DB.prepare(`SELECT id, parent_id, node_type, position, title, description, alternative_id FROM hierarchy_nodes
             WHERE research_version_id = ? ORDER BY node_type, parent_id, position`).bind(versionId).all(),
-          env.DB.prepare(`SELECT a.id, a.status, a.deadline_at, u.login, u.display_name FROM expert_assignments a
+          env.DB.prepare(`SELECT a.id, a.expert_id, a.status, a.deadline_at, u.login, u.display_name FROM expert_assignments a
             JOIN user_accounts u ON u.id = a.expert_id WHERE a.research_id = ? ORDER BY u.display_name COLLATE NOCASE`).bind(researchId).all(),
           env.DB.prepare(`SELECT id, position, title, image_object_key IS NOT NULL AS has_image, image_content_type, image_size
             FROM research_alternatives WHERE research_version_id = ? ORDER BY position`).bind(versionId).all(),
@@ -853,6 +860,43 @@ export default {
           throw error;
         }
         return json({ status: "archived" });
+      }
+
+      if (request.method === "PATCH" && !action) {
+        let body: Record<string, unknown>;
+        try { body = await readJson(request) as Record<string, unknown>; }
+        catch (error) { return json({ error: error instanceof Error ? error.message : "Некорректный запрос." }, 422); }
+        if (research.status !== "draft") return json({ error: "Изменить сроки и экспертов можно только в черновике." }, 409);
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const objective = typeof body.objective === "string" ? body.objective.trim() : "";
+        const expertIds = body.expertIds;
+        const opensAt = body.opensAt == null || body.opensAt === "" ? null : Date.parse(String(body.opensAt));
+        const closesAt = body.closesAt == null || body.closesAt === "" ? null : Date.parse(String(body.closesAt));
+        if (!title || title.length > 200 || !objective || objective.length > 4000 || !Array.isArray(expertIds) || expertIds.length > 500 || expertIds.some((id) => typeof id !== "string") || new Set(expertIds).size !== expertIds.length || (opensAt !== null && !Number.isFinite(opensAt)) || (closesAt !== null && !Number.isFinite(closesAt)) || (opensAt !== null && closesAt !== null && closesAt <= opensAt)) {
+          return json({ error: "Проверьте название, цель, список экспертов и сроки: окончание должно быть позже начала." }, 422);
+        }
+        for (const expertId of expertIds as string[]) {
+          if (await workspaceRole(env, expertId, String(research.workspace_id)) !== "expert") return json({ error: "В списке есть пользователь, который не является экспертом этого пространства." }, 422);
+        }
+        const now = new Date().toISOString();
+        const openIso = opensAt === null ? null : new Date(opensAt).toISOString();
+        const closeIso = closesAt === null ? null : new Date(closesAt).toISOString();
+        try {
+          await env.DB.batch([
+            writeGuard(env, "SELECT 1 FROM researches WHERE id = ? AND status = 'draft'", researchId),
+            env.DB.prepare("UPDATE researches SET title = ?, objective = ?, opens_at = ?, closes_at = ?, updated_at = ? WHERE id = ?")
+              .bind(title, objective, openIso, closeIso, now, researchId),
+            // Nobody can answer a draft, so assignments carry no data and are simply rebuilt.
+            env.DB.prepare("DELETE FROM expert_assignments WHERE research_id = ?").bind(researchId),
+            ...(expertIds as string[]).map((expertId) => env.DB.prepare(`INSERT INTO expert_assignments (id, research_id, research_version_id, expert_id, status, assigned_at, deadline_at)
+              VALUES (?, ?, ?, ?, 'invited', ?, ?)`).bind(newId(), researchId, versionId, expertId, now, closeIso)),
+            auditStatement(env, String(research.workspace_id), String(user.id), "research.updated", "research", researchId, { experts: expertIds.length, opensAt: openIso, closesAt: closeIso }, now),
+          ]);
+        } catch (error) {
+          if (isGuardFailure(error)) return json({ error: "Изменить сроки и экспертов можно только в черновике." }, 409);
+          throw error;
+        }
+        return json({ status: "saved" });
       }
 
       if (action === "activate" && request.method === "POST") {
@@ -880,7 +924,10 @@ export default {
           .bind(versionId).all<HierarchyNode>();
         const questionCount = evaluationQuestions(modelNodes.results ?? [], String(research.alternative_method)).length;
         if (questionCount > 2500) return json({ error: "В этой версии слишком много вопросов на одного эксперта (более 2500). Сократите число критериев или альтернатив." }, 422);
-        const assigned = await env.DB.prepare("SELECT COUNT(*) AS count FROM expert_assignments WHERE research_id = ?").bind(researchId).first<{ count: number }>();
+        const assigned = await env.DB.prepare(`SELECT COUNT(*) AS count FROM expert_assignments a
+          JOIN workspace_memberships wm ON wm.user_id = a.expert_id AND wm.workspace_id = ? AND wm.is_active = 1
+          JOIN user_accounts u ON u.id = a.expert_id AND u.is_active = 1
+          WHERE a.research_id = ? AND a.status = 'invited'`).bind(research.workspace_id, researchId).first<{ count: number }>();
         if (Number(assigned?.count ?? 0) < 1) return json({ error: "Назначьте хотя бы одного эксперта." }, 422);
         const now = new Date().toISOString();
         const startsAt = research.opens_at ? Date.parse(String(research.opens_at)) : Date.now();
@@ -888,6 +935,8 @@ export default {
         await env.DB.batch([
           env.DB.prepare("UPDATE researches SET status = ?, updated_at = ? WHERE id = ? AND status = 'draft'").bind(status, now, researchId),
           env.DB.prepare("UPDATE expert_assignments SET status = 'active' WHERE research_id = ? AND status = 'invited'").bind(researchId),
+          // Experts removed while the study was a draft never took part and must not be counted as incomplete.
+          env.DB.prepare("DELETE FROM expert_assignments WHERE research_id = ? AND status = 'closed_incomplete'").bind(researchId),
           auditStatement(env, String(research.workspace_id), String(user.id), "research.activated", "research", researchId, { status }, now),
         ]);
         return json({ research: { id: researchId, status } });

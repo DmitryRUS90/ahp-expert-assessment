@@ -101,6 +101,7 @@
             <p id="assessment-status" class="auth-message" role="status" aria-live="polite"></p>
             <div id="assessment-questions" class="assessment-questions"></div>
             <section id="assessment-results" class="assessment-results" hidden aria-live="polite"></section>
+            <section id="assessment-consistency" class="assessment-consistency" hidden aria-live="polite"></section>
             <div class="editor-actions assessment-actions"><button id="save-assessment" type="button">Сохранить черновик</button><button id="submit-assessment" class="secondary-button" type="button">Отправить анкету</button></div>
           </section>
         </section>
@@ -112,6 +113,19 @@
             <label>Логин<input name="login" required minlength="3" maxlength="120" /></label>
             <label>Имя<input name="displayName" required maxlength="120" /></label>
             <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-expert-edit">Отмена</button><button type="submit">Сохранить</button></div>
+          </form>
+        </dialog>
+        <dialog id="research-edit-dialog" class="app-dialog">
+          <form id="research-edit-form" class="stack-form">
+            <h3>Сроки и эксперты черновика</h3>
+            <input name="id" type="hidden" />
+            <label>Название<input name="title" required maxlength="200" /></label>
+            <label>Цель<textarea name="objective" rows="3" maxlength="4000" required></textarea></label>
+            <label>Открыть оценивание<input name="opensAt" type="datetime-local" /></label>
+            <label>Закрыть оценивание<input name="closesAt" type="datetime-local" /></label>
+            <fieldset class="expert-picker"><legend>Назначенные эксперты</legend><div id="research-edit-experts" class="expert-checklist"></div></fieldset>
+            <p id="research-edit-message" class="auth-message error" role="status" aria-live="polite"></p>
+            <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-research-edit">Отмена</button><button type="submit">Сохранить</button></div>
           </form>
         </dialog>
         <section class="admin-card research-list-card"><h3>Исследования</h3><div id="research-list" class="research-list"></div></section>

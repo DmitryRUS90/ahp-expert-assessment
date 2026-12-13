@@ -225,10 +225,25 @@ export interface CalculationNode {
   alternative_id?: string | null;
 }
 
+export type ComparisonKind = "criteria" | "subcriteria" | "alternatives";
+
+export interface ConsistencyDiagnostic {
+  kind: ComparisonKind;
+  parentId: string;
+  parentTitle: string;
+  size: number;
+  cr: number | null;
+  crStatus: PairwiseAnalysis["crStatus"];
+  consistencyWarning: boolean;
+  /** The comparison that disagrees most with the weights derived from the whole matrix. */
+  worstPair: { key: string; first: string; second: string } | null;
+}
+
 export interface IndividualHierarchyResult {
   criterionWeights: Array<{ id: string; title: string; weight: number }>;
   alternatives: Array<{ id: string; title: string; score: number; rank: number }>;
   comparisonMatrices: Array<{
+    kind?: ComparisonKind;
     parentId: string;
     parentTitle: string;
     elementIds: string[];
@@ -240,6 +255,52 @@ export interface IndividualHierarchyResult {
     crStatus: PairwiseAnalysis["crStatus"];
     consistencyWarning: boolean;
   }>;
+}
+
+/** CR of every comparison matrix that is already fully answered, for a draft or a submitted questionnaire. */
+export function consistencyReport(
+  nodes: CalculationNode[],
+  method: "pairwise" | "rating_1_7",
+  responses: Record<string, number>,
+): ConsistencyDiagnostic[] {
+  const childrenOf = (parentId: string, type: string) => nodes.filter((node) => node.parent_id === parentId && node.node_type === type).sort((a, b) => a.position - b.position);
+  const goal = nodes.find((node) => node.node_type === "goal" && node.parent_id === null);
+  if (!goal) return [];
+  const report: ConsistencyDiagnostic[] = [];
+
+  const inspect = (kind: ComparisonKind, parent: CalculationNode, elements: CalculationNode[]) => {
+    // One or two elements cannot be inconsistent.
+    if (elements.length < 3) return;
+    const matrix = elements.map(() => elements.map(() => 1));
+    const keyOf = (i: number, j: number) => `pairwise:${parent.id}:${elements[i].id}:${elements[j].id}`;
+    for (let i = 0; i < elements.length; i += 1) for (let j = i + 1; j < elements.length; j += 1) {
+      const value = responses[keyOf(i, j)];
+      if (!Number.isFinite(value) || value <= 0) return;
+      matrix[i][j] = value;
+      matrix[j][i] = 1 / value;
+    }
+    const result = analyzePairwiseMatrix(matrix);
+    let worstPair: ConsistencyDiagnostic["worstPair"] = null;
+    if (result.consistencyWarning) {
+      let worst = 0;
+      for (let i = 0; i < elements.length; i += 1) for (let j = i + 1; j < elements.length; j += 1) {
+        const distance = Math.abs(Math.log((matrix[i][j] * result.weights[j]) / result.weights[i]));
+        if (distance > worst) { worst = distance; worstPair = { key: keyOf(i, j), first: elements[i].title, second: elements[j].title }; }
+      }
+    }
+    report.push({ kind, parentId: parent.id, parentTitle: parent.title, size: elements.length, cr: result.cr, crStatus: result.crStatus, consistencyWarning: result.consistencyWarning, worstPair });
+  };
+
+  const criteria = childrenOf(goal.id, "criterion");
+  inspect("criteria", goal, criteria);
+  for (const criterion of criteria) {
+    const subcriteria = childrenOf(criterion.id, "subcriterion");
+    inspect("subcriteria", criterion, subcriteria);
+    if (method === "pairwise") {
+      for (const leaf of subcriteria.length ? subcriteria : [criterion]) inspect("alternatives", leaf, childrenOf(leaf.id, "alternative"));
+    }
+  }
+  return report;
 }
 
 /** Calculates one complete expert questionnaire against a fixed hierarchy version. */
@@ -255,7 +316,7 @@ export function calculateHierarchyPriority(
   if (!criteria.length) throw new AHPValidationError("В версии исследования нет критериев.");
   const matrices: IndividualHierarchyResult["comparisonMatrices"] = [];
 
-  const localPriorities = (parent: CalculationNode, elements: CalculationNode[]): number[] => {
+  const localPriorities = (kind: ComparisonKind, parent: CalculationNode, elements: CalculationNode[]): number[] => {
     if (elements.length === 1) return [1];
     const matrix = Array.from({ length: elements.length }, (_, i) =>
       Array.from({ length: elements.length }, (_, j) => i === j ? 1 : 0),
@@ -269,6 +330,7 @@ export function calculateHierarchyPriority(
     }
     const result = analyzePairwiseMatrix(matrix);
     matrices.push({
+      kind,
       parentId: parent.id,
       parentTitle: parent.title,
       elementIds: elements.map((item) => item.id),
@@ -283,13 +345,13 @@ export function calculateHierarchyPriority(
     return result.weights;
   };
 
-  const topWeights = localPriorities(goal, criteria);
+  const topWeights = localPriorities("criteria", goal, criteria);
   const leaves: Array<{ node: CalculationNode; weight: number }> = [];
   criteria.forEach((criterion, index) => {
     const subcriteria = childrenOf(criterion.id).filter((node) => node.node_type === "subcriterion");
     if (!subcriteria.length) leaves.push({ node: criterion, weight: topWeights[index] });
     else {
-      const local = localPriorities(criterion, subcriteria);
+      const local = localPriorities("subcriteria", criterion, subcriteria);
       subcriteria.forEach((subcriterion, subIndex) => leaves.push({ node: subcriterion, weight: topWeights[index] * local[subIndex] }));
     }
   });
@@ -305,7 +367,7 @@ export function calculateHierarchyPriority(
       scores.set(id, scores.get(id) ?? 0);
     }
     if (method === "pairwise") {
-      const local = localPriorities(leaf, alternatives);
+      const local = localPriorities("alternatives", leaf, alternatives);
       alternatives.forEach((alternative, index) => {
         const id = alternative.alternative_id ?? alternative.title;
         scores.set(id, (scores.get(id) ?? 0) + weight * local[index]);
@@ -356,7 +418,11 @@ export function summarizeIndividualResults(results: IndividualHierarchyResult[])
     const mean = scores.reduce((sum, value) => sum + value, 0) / scores.length;
     const variance = scores.reduce((sum, value) => sum + (value - mean) ** 2, 0) / scores.length;
     const median = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
-    const firstPlaceCount = results.filter((result) => result.alternatives.find((item) => item.id === alternative.id)!.rank === 1).length;
+    // Every object sharing an expert's highest score is in first place (a tie gives the average rank, e.g. 1.5).
+    const firstPlaceCount = results.filter((result) => {
+      const best = Math.max(...result.alternatives.map((item) => item.score));
+      return best - result.alternatives.find((item) => item.id === alternative.id)!.score <= 1e-12;
+    }).length;
     return { id: alternative.id, title: alternative.title, mean, median, min: sorted[0], max: sorted.at(-1)!, standardDeviation: Math.sqrt(variance), firstPlaceCount };
   });
   const ranks = ranksFromScores(rows.map((item) => item.mean));

@@ -62,22 +62,48 @@ function downloadCsv(filename, rows) {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
+// Best first; objects with equal scores share a range of places, e.g. "1–2".
+function rankRows(rows) {
+  const sorted = [...rows].sort((a, b) => b.score - a.score);
+  const same = (a, b) => Math.abs(a.score - b.score) <= 1e-12;
+  return sorted.map((item) => {
+    const first = sorted.findIndex((other) => same(other, item));
+    const last = sorted.findLastIndex((other) => same(other, item));
+    return { ...item, place: first === last ? String(first + 1) : `${first + 1}–${last + 1}` };
+  });
+}
+
+function makeTable(headers, rows) {
+  const table = document.createElement("table");
+  const head = table.createTHead().insertRow();
+  for (const value of headers) { const th = document.createElement("th"); th.textContent = value; head.append(th); }
+  const body = table.createTBody();
+  for (const values of rows) { const tr = body.insertRow(); for (const value of values) tr.insertCell().textContent = value; }
+  return table;
+}
+
+const GROUP_NOTE = "Групповой балл — среднее итоговых баллов экспертов. Средние веса критериев приводятся для описания: их произведение на средние оценки может не совпадать с групповым баллом.";
+
+const consistencyCsvRow = (matrix) => [matrixLabel(matrix), matrix.cr ?? "н/д", matrix.consistencyWarning ? "CR выше 0,10" : ""];
+
 function resultCsvRows(result) {
   return [["Раздел", "Критерий/объект", "Оценка", "Место", "Медиана", "Минимум", "Максимум", "Стандартное отклонение", "Первое место"],
     ["Критерии", "Критерий/подкритерий", "Средний вес экспертов"], ...result.criterionWeights.map((c) => ["Критерии", c.title, c.weight]),
     ["Объекты", "Объект", "Средняя оценка AIP", "Место", "Медиана", "Минимум", "Максимум", "Стандартное отклонение", "Первое место у экспертов"],
-    ...result.alternatives.map((a) => ["Объекты", a.title, a.score, a.rank, a.median, a.min, a.max, a.standardDeviation, a.firstPlaceCount])];
+    ...rankRows(result.alternatives).map((a) => ["Объекты", a.title, a.score, a.rank, a.median, a.min, a.max, a.standardDeviation, a.firstPlaceCount]),
+    ...(!result.comparisonMatrices ? [["Примечание", GROUP_NOTE]] : [["Согласованность", "Матрица", "CR", "Предупреждение"], ...result.comparisonMatrices.map((matrix) => ["Согласованность", ...consistencyCsvRow(matrix)])])];
 }
 
 function fullResearchCsvRows(payload) {
   const rows = [["ГРУППОВОЙ РЕЗУЛЬТАТ"], ["Завершённых анкет", payload.result.expertCount], ["Согласованность рангов (Kendall W)", payload.result.kendallW ?? "н/д"],
-    ["Средние веса критериев"], ["Критерий", "Вес"], ...payload.result.criterionWeights.map((c) => [c.title, c.weight]),
+    ["Средние веса критериев"], [GROUP_NOTE], ["Критерий", "Вес"], ...payload.result.criterionWeights.map((c) => [c.title, c.weight]),
     ["Итог по объектам"], ["Объект", "Средний балл", "Место", "Медиана", "Минимум", "Максимум", "Стандартное отклонение", "Первые места"],
-    ...payload.result.alternatives.map((a) => [a.title, a.score, a.rank, a.median, a.min, a.max, a.standardDeviation, a.firstPlaceCount]), [],
+    ...rankRows(payload.result.alternatives).map((a) => [a.title, a.score, a.rank, a.median, a.min, a.max, a.standardDeviation, a.firstPlaceCount]), [],
     ["ИНДИВИДУАЛЬНЫЕ РЕЗУЛЬТАТЫ ВСЕХ ЭКСПЕРТОВ"], ["Эксперт", "Логин", "Раздел", "Критерий / объект", "Балл / вес", "Место"]];
   for (const expert of payload.individuals ?? []) {
     for (const criterion of expert.result.criterionWeights) rows.push([expert.displayName, expert.login, "Вес критерия", criterion.title, criterion.weight, ""]);
-    for (const alternative of expert.result.alternatives) rows.push([expert.displayName, expert.login, "Оценка объекта", alternative.title, alternative.score, alternative.rank]);
+    for (const alternative of rankRows(expert.result.alternatives)) rows.push([expert.displayName, expert.login, "Оценка объекта", alternative.title, alternative.score, alternative.rank]);
+    for (const matrix of expert.result.comparisonMatrices ?? []) rows.push([expert.displayName, expert.login, "Согласованность (CR)", ...consistencyCsvRow(matrix)]);
   }
   return rows;
 }
@@ -129,7 +155,9 @@ async function loadAdminLists() {
     if (item.status === "draft") {
       const edit = document.createElement("button"); edit.type = "button"; edit.textContent = "Настроить структуру"; edit.dataset.researchId = item.id;
       edit.addEventListener("click", () => openResearchEditor(item.id, item.title));
-      row.append(edit);
+      const settings = document.createElement("button"); settings.type = "button"; settings.textContent = "Сроки и эксперты";
+      settings.addEventListener("click", () => openResearchSettings(item.id));
+      row.append(edit, settings);
     } else {
       const report = document.createElement("button"); report.type = "button"; report.textContent = "Просмотр результатов";
       report.addEventListener("click", async () => {
@@ -139,26 +167,27 @@ async function loadAdminLists() {
           let panel = row.querySelector(".admin-results"); if (!panel) { panel = document.createElement("div"); panel.className = "admin-results"; row.append(panel); }
           panel.replaceChildren();
           const intro = document.createElement("p"); intro.textContent = `Групповой результат · ${payload.result.expertCount} завершённых анкет · Kendall W: ${payload.result.kendallW == null ? "н/д" : payload.result.kendallW.toFixed(3)}`; panel.append(intro);
-          const groupTable = document.createElement("table"); groupTable.innerHTML = "<thead><tr><th>Место</th><th>Объект</th><th>Средний балл</th><th>Разброс (min–max)</th></tr></thead>";
-          const tbody = document.createElement("tbody");
-          for (const result of payload.result.alternatives) { const tr = document.createElement("tr"); for (const value of [`${result.rank}`, result.title, Number(result.score).toFixed(4), `${Number(result.min).toFixed(4)}–${Number(result.max).toFixed(4)}`]) { const td = document.createElement("td"); td.textContent = value; tr.append(td); } tbody.append(tr); }
-          groupTable.append(tbody); panel.append(groupTable);
-          renderColumnChart(panel, payload.result.alternatives, "Столбчатая диаграмма группового результата");
+          const groupRows = rankRows(payload.result.alternatives);
+          panel.append(makeTable(["Место", "Объект", "Средний балл", "Разброс (min–max)", "Первое место у экспертов"],
+            groupRows.map((result) => [result.place, result.title, Number(result.score).toFixed(4), `${Number(result.min).toFixed(4)}–${Number(result.max).toFixed(4)}`, String(result.firstPlaceCount)])));
+          const note = document.createElement("p"); note.className = "chart-note"; note.textContent = GROUP_NOTE; panel.append(note);
+          renderColumnChart(panel, groupRows, "Столбчатая диаграмма группового результата");
           const groupExport = document.createElement("button"); groupExport.type = "button"; groupExport.textContent = "Скачать общий CSV"; groupExport.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-group.csv`, resultCsvRows(payload.result))); panel.append(groupExport);
           const fullExport = document.createElement("button"); fullExport.type = "button"; fullExport.textContent = "Скачать полный отчёт: группа и все эксперты";
           fullExport.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-full-report.csv`, fullResearchCsvRows(payload))); panel.append(fullExport);
           const expertHeading = document.createElement("h4"); expertHeading.textContent = "Индивидуальные результаты экспертов"; panel.append(expertHeading);
           for (const expert of payload.individuals ?? []) {
             const expertDetails = document.createElement("details"); expertDetails.className = "individual-result";
-            const expertSummary = document.createElement("summary"); expertSummary.textContent = `${expert.displayName} · ${expert.login}`; expertDetails.append(expertSummary);
-            const expertTable = document.createElement("table"); expertTable.innerHTML = "<thead><tr><th>Место</th><th>Объект</th><th>Индивидуальный балл</th></tr></thead>";
-            const expertBody = document.createElement("tbody");
-            for (const result of expert.result.alternatives) { const tr = document.createElement("tr"); for (const value of [`${result.rank}`, result.title, Number(result.score).toFixed(4)]) { const td = document.createElement("td"); td.textContent = value; tr.append(td); } expertBody.append(tr); }
-            expertTable.append(expertBody); expertDetails.append(expertTable);
-            renderColumnChart(expertDetails, expert.result.alternatives, "Индивидуальный рейтинг объектов");
+            const matrices = expert.result.comparisonMatrices ?? [];
+            const inconsistent = matrices.filter((matrix) => matrix.consistencyWarning).length;
+            const expertSummary = document.createElement("summary"); expertSummary.textContent = `${expert.displayName} · ${expert.login}${inconsistent ? ` · матриц с CR > 0,10: ${inconsistent}` : ""}`; expertDetails.append(expertSummary);
+            const expertRows = rankRows(expert.result.alternatives);
+            expertDetails.append(makeTable(["Место", "Объект", "Индивидуальный балл"], expertRows.map((result) => [result.place, result.title, Number(result.score).toFixed(4)])));
+            renderColumnChart(expertDetails, expertRows, "Индивидуальный рейтинг объектов");
+            if (matrices.length) expertDetails.append(makeTable(["Матрица сравнений", "CR", "Предупреждение"], matrices.map((matrix) => [matrixLabel(matrix), matrix.cr == null ? "н/д" : matrix.cr.toFixed(3), matrix.consistencyWarning ? "выше 0,10" : "—"])));
             const weights = document.createElement("p"); weights.textContent = `Веса критериев: ${expert.result.criterionWeights.map((c) => `${c.title} — ${Number(c.weight).toFixed(4)}`).join("; ")}`; expertDetails.append(weights);
             const exportOne = document.createElement("button"); exportOne.type = "button"; exportOne.textContent = "Скачать CSV эксперта";
-            exportOne.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-${expert.login}.csv`, resultCsvRows({ criterionWeights: expert.result.criterionWeights, alternatives: expert.result.alternatives })));
+            exportOne.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-${expert.login}.csv`, resultCsvRows({ criterionWeights: expert.result.criterionWeights, alternatives: expert.result.alternatives, comparisonMatrices: expert.result.comparisonMatrices })));
             expertDetails.append(exportOne); panel.append(expertDetails);
           }
           showDashboardMessage("Показан групповой и индивидуальные результаты; для каждого можно скачать отдельный CSV.");
@@ -272,6 +301,41 @@ document.querySelector("#expert-edit-form").addEventListener("submit", async (ev
 });
 document.querySelector("#cancel-expert-edit").addEventListener("click", () => document.querySelector("#expert-edit-dialog").close());
 
+// datetime-local inputs work in the browser's own time zone.
+const toLocalInput = (iso) => iso ? new Date(Date.parse(iso) - new Date(iso).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : "";
+
+async function openResearchSettings(researchId) {
+  try {
+    const [data, directory] = await Promise.all([api(`/api/researches/${researchId}`), api(`/api/workspaces/${activeWorkspaceId}/experts`)]);
+    const form = document.querySelector("#research-edit-form");
+    form.elements.id.value = researchId;
+    form.elements.title.value = data.research.title;
+    form.elements.objective.value = data.research.objective;
+    form.elements.opensAt.value = toLocalInput(data.research.opens_at);
+    form.elements.closesAt.value = toLocalInput(data.research.closes_at);
+    const assigned = new Set(data.assignments.filter((item) => item.status === "invited").map((item) => item.expert_id));
+    const list = document.querySelector("#research-edit-experts"); list.replaceChildren();
+    for (const expert of directory.experts.filter((item) => item.is_active && item.workspace_active)) {
+      const label = document.createElement("label"); label.className = "expert-check-row";
+      const checkbox = document.createElement("input"); checkbox.type = "checkbox"; checkbox.name = "expert"; checkbox.value = expert.id; checkbox.checked = assigned.has(expert.id);
+      const text = document.createElement("span"); text.textContent = `${expert.display_name} · ${expert.login}`;
+      label.append(checkbox, text); list.append(label);
+    }
+    document.querySelector("#research-edit-message").textContent = "";
+    document.querySelector("#research-edit-dialog").showModal();
+  } catch (error) { showDashboardMessage(error.message, true); }
+}
+
+document.querySelector("#research-edit-form").addEventListener("submit", async (event) => {
+  event.preventDefault(); const form = new FormData(event.currentTarget);
+  const iso = (value) => value ? new Date(value).toISOString() : null;
+  try {
+    await api(`/api/researches/${form.get("id")}`, { method: "PATCH", body: JSON.stringify({ title: form.get("title"), objective: form.get("objective"), opensAt: iso(form.get("opensAt")), closesAt: iso(form.get("closesAt")), expertIds: form.getAll("expert") }) });
+    document.querySelector("#research-edit-dialog").close(); showDashboardMessage("Сроки и эксперты черновика сохранены."); await loadAdminLists();
+  } catch (error) { document.querySelector("#research-edit-message").textContent = error.message; }
+});
+document.querySelector("#cancel-research-edit").addEventListener("click", () => document.querySelector("#research-edit-dialog").close());
+
 async function openResearchEditor(researchId, title) {
   try {
     const data = await api(`/api/researches/${researchId}`);
@@ -384,25 +448,69 @@ function makeRatingControl(question, responses, editable) {
   wrapper.append(low, slider, high, value); row.append(label, wrapper); return row;
 }
 
+// Slider positions run from "first object" (left, 9) to "second object" (right, 1/9), matching the heading.
+const sliderPositions = [...saatySliderValues].reverse();
+const describeComparison = (question, value) => value === 1 ? "Равная важность · 1"
+  : value > 1 ? `Важнее «${question.firstTitle}» · ${value}` : `Важнее «${question.secondTitle}» · ${Math.round(1 / value)}`;
+
 function makePairwiseSlider(question, responses, editable) {
   const wrapper = document.createElement("div"); wrapper.className = "pairwise-slider-wrap";
   const labels = document.createElement("div"); labels.className = "pairwise-slider-labels";
-  const second = document.createElement("span"); second.textContent = `Второй критерий важнее · 1/9`;
+  const first = document.createElement("span"); first.textContent = `«${question.firstTitle}» важнее · 9`;
   const equal = document.createElement("span"); equal.textContent = "Равная важность · 1";
-  const first = document.createElement("span"); first.textContent = "Первый критерий важнее · 9";
-  labels.append(second, equal, first);
+  const second = document.createElement("span"); second.textContent = `«${question.secondTitle}» важнее · 9`;
+  labels.append(first, equal, second);
   const slider = document.createElement("input"); slider.type = "range"; slider.min = "0"; slider.max = "16"; slider.step = "1";
   slider.setAttribute("aria-label", `Сравнение критериев: ${question.firstTitle} и ${question.secondTitle}`);
-  const savedIndex = saatySliderValues.findIndex((value) => value === responses[question.key]);
+  const savedIndex = sliderPositions.findIndex((value) => value === responses[question.key]);
   slider.value = String(savedIndex >= 0 ? savedIndex : 8); slider.dataset.responseKey = question.key; slider.dataset.kind = "pairwise-slider"; slider.dataset.answered = savedIndex >= 0 ? "1" : "0"; slider.disabled = !editable;
-  const output = document.createElement("output"); output.className = "pairwise-value"; output.textContent = savedIndex >= 0 ? formatSaaty(responses[question.key]) : "не выбрано";
+  const output = document.createElement("output"); output.className = "pairwise-value";
+  const show = (text) => { output.textContent = text; slider.setAttribute("aria-valuetext", text); };
+  show(savedIndex >= 0 ? describeComparison(question, responses[question.key]) : "не выбрано");
   wrapper.classList.toggle("unanswered", savedIndex < 0);
-  const markAnswered = () => { slider.dataset.answered = "1"; wrapper.classList.remove("unanswered"); output.textContent = formatSaaty(saatySliderValues[Number(slider.value)]); scheduleDraftSave(); };
+  const markAnswered = () => { slider.dataset.answered = "1"; wrapper.classList.remove("unanswered"); show(describeComparison(question, sliderPositions[Number(slider.value)])); scheduleDraftSave(); };
   slider.addEventListener("input", markAnswered);
   // A range input fires no event when the expert leaves it in the centre, so "equal" needs its own explicit control.
   const equalChoice = document.createElement("button"); equalChoice.type = "button"; equalChoice.className = "secondary-button equal-choice"; equalChoice.textContent = "Выбрать «равная важность»"; equalChoice.disabled = !editable;
   equalChoice.addEventListener("click", () => { slider.value = "8"; markAnswered(); });
   wrapper.append(labels, slider, output, equalChoice); return wrapper;
+}
+
+// Options for comparing two objects, listed from the first object to the second, with their names.
+function comparisonOptions(question) {
+  const strength = { 9: "значительно", 7: "очень сильно", 5: "сильно", 3: "умеренно" };
+  return sliderPositions.map((value) => {
+    if (value === 1) return [value, "Одинаковая важность — 1"];
+    const steps = value > 1 ? value : Math.round(1 / value);
+    const title = value > 1 ? question.firstTitle : question.secondTitle;
+    return [value, strength[steps] ? `«${title}» ${strength[steps]} важнее — ${steps}` : `«${title}»: промежуточное значение — ${steps}`];
+  });
+}
+
+const matrixLabel = (matrix) => matrix.kind === "criteria" ? "Критерии верхнего уровня"
+  : matrix.kind === "subcriteria" ? `Подкритерии критерия «${matrix.parentTitle}»`
+  : matrix.kind === "alternatives" ? `Объекты по критерию «${matrix.parentTitle}»` : `Сравнения для «${matrix.parentTitle}»`;
+const formatCr = (matrix) => matrix.cr == null ? "CR не рассчитывается (слишком большая матрица)" : `CR = ${matrix.cr.toFixed(3)}`;
+
+let lastConsistency = [];
+function renderConsistency(matrices) {
+  lastConsistency = matrices ?? [];
+  const panel = document.querySelector("#assessment-consistency"); panel.replaceChildren(); panel.hidden = !lastConsistency.length;
+  if (!lastConsistency.length) return;
+  const heading = document.createElement("h4"); heading.textContent = "Согласованность ваших сравнений";
+  const help = document.createElement("p"); help.className = "phase-help"; help.textContent = "CR показывает, насколько сравнения в одной группе не противоречат друг другу. Ориентир — не выше 0,10. Это не оценка правильности: анкету можно отправить и с предупреждением.";
+  panel.append(heading, help);
+  for (const matrix of lastConsistency) {
+    const line = document.createElement("p"); line.className = matrix.consistencyWarning ? "consistency-warning" : "consistency-ok";
+    line.textContent = `${matrixLabel(matrix)}: ${formatCr(matrix)}${matrix.consistencyWarning ? " — есть противоречия." : matrix.cr == null ? "." : " — в пределах ориентира."}`;
+    if (matrix.worstPair) {
+      line.append(` Сильнее всего расходится с остальными: «${matrix.worstPair.first} ↔ ${matrix.worstPair.second}». `);
+      const show = document.createElement("button"); show.type = "button"; show.className = "secondary-button consistency-jump"; show.textContent = "Показать";
+      show.addEventListener("click", () => document.querySelector(`[data-response-key="${matrix.worstPair.key}"]`)?.closest(".question-card")?.scrollIntoView({ behavior: "smooth", block: "center" }));
+      line.append(show);
+    }
+    panel.append(line);
+  }
 }
 
 async function openAssessment(assignmentId) {
@@ -423,22 +531,21 @@ async function openAssessment(assignmentId) {
     status.textContent = data.submitted ? "Анкета отправлена. Ответы доступны только для просмотра." : data.status === "closed" ? "Срок завершён. Можно просмотреть сохранённые ответы." : data.status === "scheduled" ? "Оценивание ещё не началось." : `Ответов: ${Object.keys(data.responses).length} из ${data.questions.length}. Изменения сохраняются в черновик.`;
     const container = document.querySelector("#assessment-questions"); container.replaceChildren();
     const instructions = document.querySelector("#assessment-instructions");
-    instructions.textContent = "Оценивание проходит в два шага. Сначала сравните критерии между собой: для каждой пары укажите, какой критерий важнее. Здесь всегда используется шкала Саати 1/9–9, а центр 1 означает равную важность. Сравнение, которое вы не выбрали, не считается ответом: передвиньте ползунок или нажмите «Выбрать „равная важность“». Затем оцените объекты: выбранный администратором метод применяется только на этом шаге — попарные сравнения или шкала соответствия 1–7.";
+    instructions.textContent = "Оценивание проходит в два шага. Сначала сравните критерии между собой: для каждой пары укажите, какой критерий важнее. Здесь всегда используется шкала Саати 1/9–9, а центр 1 означает равную важность: двигайте ползунок в сторону того критерия, который важнее. Сравнение, которое вы не выбрали, не считается ответом: передвиньте ползунок или нажмите «Выбрать „равная важность“». Затем оцените объекты: выбранный администратором метод применяется только на этом шаге — попарные сравнения или шкала соответствия 1–7.";
     const resultPanel = document.querySelector("#assessment-results"); resultPanel.replaceChildren(); resultPanel.hidden = !data.ownResult && !data.groupResult;
     if (data.ownResult || data.groupResult) {
       const heading = document.createElement("h3"); heading.textContent = "Результаты"; resultPanel.append(heading);
-      const renderTable = (title, rows, scoreKey = "score") => {
+      const renderTable = (title, rows) => {
         const label = document.createElement("h4"); label.textContent = title; resultPanel.append(label);
-        const table = document.createElement("table");
-        for (const [index, item] of rows.entries()) { const row = table.insertRow(); row.insertCell().textContent = String(index + 1); row.insertCell().textContent = item.title; row.insertCell().textContent = Number(item[scoreKey]).toFixed(4); row.insertCell().textContent = item.rank ? `Место ${item.rank}` : ""; }
-        resultPanel.append(table);
-        renderColumnChart(resultPanel, rows, `${title} — столбчатая диаграмма`);
+        const ranked = rankRows(rows);
+        resultPanel.append(makeTable(["Место", "Объект", "Балл"], ranked.map((item) => [item.place, item.title, Number(item.score).toFixed(4)])));
+        renderColumnChart(resultPanel, ranked, `${title} — столбчатая диаграмма`);
       };
       if (data.ownResult) renderTable("Ваш рейтинг объектов", data.ownResult.alternatives);
-      if (data.ownResult?.comparisonMatrices?.some((matrix) => matrix.consistencyWarning)) { const warning = document.createElement("p"); warning.className = "auth-message"; warning.textContent = "В отдельных попарных матрицах обнаружена несогласованность (CR > 0,10). Результат сохранён; проверьте его вместе с администратором."; resultPanel.append(warning); }
       if (data.groupResult) renderTable(`Общий результат экспертов · ${data.groupResult.expertCount} анкет · Kendall W: ${data.groupResult.kendallW == null ? "н/д" : data.groupResult.kendallW.toFixed(3)}`, data.groupResult.alternatives);
       else if (data.ownResult) { const pending = document.createElement("p"); pending.textContent = "Общий результат появится, когда все эксперты отправят анкету или завершится срок оценивания."; resultPanel.append(pending); }
     }
+    renderConsistency(data.consistency);
     const makePhase = (title, help) => {
       const phase = document.createElement("section"); phase.className = "assessment-phase";
       const heading = document.createElement("h4"); heading.textContent = title;
@@ -478,7 +585,6 @@ async function openAssessment(assignmentId) {
         alternativesBody.append(card);
       }
     } else {
-      const saatyOptions = [[1/9,"Вторая значительно важнее — 1/9"],[1/8,"Промежуточное значение — 1/8"],[1/7,"Вторая очень важнее — 1/7"],[1/6,"Промежуточное значение — 1/6"],[1/5,"Вторая сильно важнее — 1/5"],[1/4,"Промежуточное значение — 1/4"],[1/3,"Вторая умеренно важнее — 1/3"],[1/2,"Промежуточное значение — 1/2"],[1,"Одинаковая важность — 1"],[2,"Первая умеренно важнее — 2"],[3,"Первая умеренно важнее — 3"],[4,"Промежуточное значение — 4"],[5,"Первая сильно важнее — 5"],[6,"Промежуточное значение — 6"],[7,"Первая очень важнее — 7"],[8,"Промежуточное значение — 8"],[9,"Первая значительно важнее — 9"]];
       for (const question of alternativeQuestions) {
         const card = document.createElement("article"); card.className = "question-card";
         const context = document.createElement("p"); context.className = "question-context"; context.textContent = question.groupTitle;
@@ -496,7 +602,7 @@ async function openAssessment(assignmentId) {
         }
         const select = document.createElement("select"); select.className = "pairwise-control"; select.dataset.responseKey = question.key; select.dataset.kind = "pairwise"; select.disabled = !assessmentEditable;
         const prompt = document.createElement("option"); prompt.value = ""; prompt.textContent = "Выберите относительную важность"; select.append(prompt);
-        for (const [value, label] of saatyOptions) { const option = document.createElement("option"); option.value = String(value); option.textContent = label; select.append(option); }
+        for (const [value, label] of comparisonOptions(question)) { const option = document.createElement("option"); option.value = String(value); option.textContent = label; select.append(option); }
         if (question.key in data.responses) select.value = String(data.responses[question.key]);
         select.addEventListener("change", scheduleDraftSave); card.append(select); alternativesBody.append(card);
       }
@@ -515,7 +621,7 @@ function collectAssessmentResponses() {
     if (control.dataset.kind === "pairwise" && !control.value) continue;
     if (control.dataset.kind === "pairwise-slider" && control.dataset.answered !== "1") continue;
     responses[control.dataset.responseKey] = control.dataset.kind === "pairwise-slider"
-      ? saatySliderValues[Number(control.value)]
+      ? sliderPositions[Number(control.value)]
       : Number(control.value);
   }
   return responses;
@@ -531,6 +637,7 @@ async function performSave() {
   if (assignmentId !== activeAssignmentId) return;
   sessionRevision = result.revision;
   Object.assign(savedResponses, changed);
+  renderConsistency(result.consistency);
   const status = document.querySelector("#assessment-status");
   status.classList.remove("error"); status.textContent = `Черновик сохранён · ${Object.keys(savedResponses).length} ответов.`;
 }
@@ -743,11 +850,14 @@ document.querySelector("#close-editor").addEventListener("click", () => { resear
 
 document.querySelector("#save-assessment").addEventListener("click", () => { saveAssessmentDraft().catch(() => {}); });
 document.querySelector("#submit-assessment").addEventListener("click", async () => {
-  if (!confirm("Отправить анкету? После отправки ответы нельзя будет изменить.")) return;
   const button = document.querySelector("#submit-assessment"); button.disabled = true;
   try {
     clearTimeout(saveTimer); saveTimer = null;
+    // Saved first, so that the warning below describes exactly what is about to be submitted.
     await saveAssessmentDraft();
+    const inconsistent = lastConsistency.filter((matrix) => matrix.consistencyWarning).map((matrix) => `• ${matrixLabel(matrix)}: ${formatCr(matrix)}`);
+    const warning = inconsistent.length ? `Есть противоречия в сравнениях:\n${inconsistent.join("\n")}\nВы можете вернуться и проверить их.\n\n` : "";
+    if (!confirm(`${warning}Отправить анкету? После отправки ответы нельзя будет изменить.`)) return;
     const result = await api(`/api/my/assignments/${activeAssignmentId}/submit`, { method: "POST", body: JSON.stringify({ baseRevision: sessionRevision }) });
     const status = document.querySelector("#assessment-status"); status.classList.remove("error"); status.textContent = `Анкета отправлена. Сохранено ответов: ${result.responseCount}.`;
     assessmentEditable = false;
