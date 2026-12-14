@@ -23,5 +23,17 @@ Experts open only their own assignments through `GET /api/my/assignments/{assign
 
 A result is calculated when a submission arrives or the cron finds a final result missing; a published result that includes every submitted questionnaire is not recalculated. The answers used by each run are stored per expert in `calculation_inputs`.
 
+## Reports and sensitivity
+
+For a calculated research, `GET /api/researches/{researchId}/sensitivity` (admin) moves one criterion or subcriterion weight at a time from 0 to 1, keeping the experts' judgments about the objects, and returns the exact weights at which the leader changes. `GET /report` returns aggregated data for the printable group report (admins at any time, assigned experts only after publication; no names or individual answers), and `GET /export` returns everything for the XLSX workbook (admin only, audited). Both files are built in the browser; PDF is saved from the browser's print window.
+
+## Accounts
+
+Five failed sign-ins for one login from one address within 15 minutes are answered with 429 (also 50 per address and 50 per login). `POST /api/auth/password` takes `{currentPassword, newPassword}` and signs out other devices. `POST /api/workspaces/{workspaceId}/experts/{userId}/password` sets a temporary password that the expert must replace at the next sign-in; it is refused for accounts that also belong to another workspace.
+
+## Code and tests
+
+`src/worker.ts` only routes requests; handlers are in `src/routes/`, the calculation core in `src/ahp.ts` and `src/sensitivity.ts`. `npm test` runs the type check, the mathematical control cases of the specification (12.1) and scenario tests against a local Worker with a temporary database.
+
 The migrations define accounts, sessions, workspaces, research versions, assignments, revisioned judgments, calculation runs, results, exports, audit events, and an outbox. Passwords are stored as PBKDF2-SHA-256 hashes with per-account salts; with 100,000 iterations (the Cloudflare Workers production limit); session cookies are Secure, HttpOnly, SameSite=Lax and contain only an opaque token whose hash is stored in D1. To deploy, create D1 and R2 resources, set the real D1 identifier and R2 bucket name in `wrangler.jsonc`, apply `npm run db:migrate:remote` (also after every update that adds files to `migrations/`, before `npm run deploy`), store `BOOTSTRAP_TOKEN` with Wrangler secrets, and run `npm run deploy`. No production Cloudflare resources have been created from this workspace.
 
