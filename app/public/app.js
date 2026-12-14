@@ -1,3 +1,5 @@
+import { printGroupReport, printOwnReport, renderSensitivity, workbookParts } from "./reports.js";
+
 const statusDot = document.querySelector("#status-dot");
 const statusText = document.querySelector("#status-text");
 const loginForm = document.querySelector("#login-form");
@@ -54,6 +56,43 @@ function renderList(container, entries, formatter) {
     item.textContent = formatter(entry);
     container.append(item);
   }
+}
+
+function downloadBlob(filename, parts, type) {
+  const link = document.createElement("a"); link.href = URL.createObjectURL(new Blob(parts, { type })); link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+const fileName = (title) => title.replace(/[^\p{L}\p{N}-]+/gu, "_");
+const reportUi = { makeTable, rankRows, matrixLabel: (matrix) => matrixLabel(matrix) };
+
+// Buttons for the XLSX and PDF files and the sensitivity view of one research.
+function reportTools(item) {
+  const box = document.createElement("div"); box.className = "report-tools";
+  const output = document.createElement("div"); output.className = "sensitivity"; output.hidden = true;
+  const button = (label, action) => {
+    const control = document.createElement("button"); control.type = "button"; control.textContent = label;
+    control.addEventListener("click", async () => {
+      control.disabled = true;
+      try { await action(); } catch (error) { showDashboardMessage(error.message, true); }
+      finally { control.disabled = false; }
+    });
+    box.append(control);
+  };
+  button("Анализ чувствительности", async () => {
+    renderSensitivity(output, await api(`/api/researches/${item.id}/sensitivity`), reportUi);
+    output.hidden = false;
+  });
+  button("Групповой отчёт (PDF)", async () => {
+    const [data, sensitivity] = await Promise.all([api(`/api/researches/${item.id}/report`), api(`/api/researches/${item.id}/sensitivity`)]);
+    printGroupReport(data, sensitivity, reportUi);
+    showDashboardMessage("В окне печати выберите «Сохранить как PDF».");
+  });
+  button("Подробный экспорт (XLSX)", async () => {
+    const [data, sensitivity] = await Promise.all([api(`/api/researches/${item.id}/export`), api(`/api/researches/${item.id}/sensitivity`)]);
+    downloadBlob(`${fileName(data.research.title)}.xlsx`, workbookParts(data, sensitivity, reportUi), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  });
+  return [box, output];
 }
 
 function downloadCsv(filename, rows) {
@@ -173,6 +212,7 @@ async function loadAdminLists() {
             groupRows.map((result) => [result.place, result.title, Number(result.score).toFixed(4), `${Number(result.min).toFixed(4)}–${Number(result.max).toFixed(4)}`, String(result.firstPlaceCount)])));
           const note = document.createElement("p"); note.className = "chart-note"; note.textContent = GROUP_NOTE; panel.append(note);
           renderColumnChart(panel, groupRows, "Столбчатая диаграмма группового результата");
+          panel.append(...reportTools(item));
           const groupExport = document.createElement("button"); groupExport.type = "button"; groupExport.textContent = "Скачать общий CSV"; groupExport.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-group.csv`, resultCsvRows(payload.result))); panel.append(groupExport);
           const fullExport = document.createElement("button"); fullExport.type = "button"; fullExport.textContent = "Скачать полный отчёт: группа и все эксперты";
           fullExport.addEventListener("click", () => downloadCsv(`${item.title.replace(/[^\p{L}\p{N}-]+/gu, "_")}-full-report.csv`, fullResearchCsvRows(payload))); panel.append(fullExport);
@@ -549,6 +589,15 @@ async function openAssessment(assignmentId) {
         resultPanel.append(makeTable(["Место", "Объект", "Балл"], ranked.map((item) => [item.place, item.title, Number(item.score).toFixed(4)])));
         renderColumnChart(resultPanel, ranked, `${title} — столбчатая диаграмма`);
       };
+      const tools = document.createElement("div"); tools.className = "report-tools";
+      const pdfButton = (label, action) => {
+        const control = document.createElement("button"); control.type = "button"; control.className = "secondary-button"; control.textContent = label;
+        control.addEventListener("click", async () => { try { await action(); } catch (error) { await showAssessmentError(error); } });
+        tools.append(control);
+      };
+      if (data.ownResult) pdfButton("Сохранить мой результат в PDF", () => printOwnReport(data, reportUi));
+      if (data.groupResult) pdfButton("Групповой отчёт (PDF)", async () => printGroupReport(await api(`/api/researches/${data.assignment.research_id}/report`), null, reportUi));
+      resultPanel.append(tools);
       if (data.ownResult) renderTable("Ваш рейтинг объектов", data.ownResult.alternatives);
       if (data.groupResult) renderTable(`Общий результат экспертов · ${data.groupResult.expertCount} анкет · Kendall W: ${data.groupResult.kendallW == null ? "н/д" : data.groupResult.kendallW.toFixed(3)}`, data.groupResult.alternatives);
       else if (data.ownResult) { const pending = document.createElement("p"); pending.textContent = "Общий результат появится, когда все эксперты отправят анкету или завершится срок оценивания."; resultPanel.append(pending); }
@@ -804,6 +853,8 @@ async function signOut() {
 
 document.querySelector("#change-password-button").addEventListener("click", openPasswordDialog);
 passwordDialog.addEventListener("cancel", (event) => { if (passwordChangeRequired) event.preventDefault(); });
+// Chrome closes a dialog on a repeated Escape even when "cancel" is prevented.
+passwordDialog.addEventListener("close", () => { if (passwordChangeRequired) passwordDialog.showModal(); });
 document.querySelector("#cancel-password").addEventListener("click", () => { if (passwordChangeRequired) signOut(); else passwordDialog.close(); });
 passwordForm.addEventListener("submit", async (event) => {
   event.preventDefault();

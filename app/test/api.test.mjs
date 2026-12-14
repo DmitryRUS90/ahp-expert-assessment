@@ -229,3 +229,43 @@ describe("passwords", () => {
     assert.equal((await attempt(person.login, PASSWORD, "203.0.113.4")).status, 429);
   });
 });
+
+describe("reports and sensitivity", () => {
+  test("only the administrator gets sensitivity and the export; experts get the group report after publication", async () => {
+    const [first, second, stranger] = [await api.expert(), await api.expert(), await api.expert()];
+    const id = await api.research({ experts: [first, second], criteria: ["K1", "K2"] });
+    const get = (kind, cookie) => api.request("GET", `/api/researches/${id}/${kind}`, { cookie });
+    assert.equal((await get("sensitivity", api.admin)).data.available, false);
+    assert.equal((await get("report", api.admin)).status, 409);
+    const answer = async (person) => {
+      const form = await api.questionnaire(person, id);
+      await form.save(form.answers((index, key) => (key.startsWith("pairwise") ? 3 : 1 + (index % 7))));
+      assert.equal((await form.submit()).status, 200);
+    };
+    await answer(first);
+    assert.equal((await get("report", first.cookie)).status, 409);
+    assert.equal((await get("report", api.admin)).data.run.state, "waiting");
+    await answer(second);
+
+    const sensitivity = await get("sensitivity", api.admin);
+    assert.equal(sensitivity.status, 200);
+    assert.equal(sensitivity.data.expertCount, 2);
+    assert.equal(sensitivity.data.factors.length, 2);
+    assert.equal((await get("sensitivity", first.cookie)).status, 404);
+
+    const report = await get("report", first.cookie);
+    assert.equal(report.status, 200);
+    assert.equal(report.data.composition.included, 2);
+    const text = JSON.stringify(report.data);
+    for (const secret of [first.login, second.login, second.id, "individuals", "answers"]) assert.ok(!text.includes(`"${secret}"`), secret);
+    assert.equal((await get("report", stranger.cookie)).status, 404);
+    assert.equal((await get("export", first.cookie)).status, 403);
+    assert.equal((await get("export", stranger.cookie)).status, 404);
+
+    const exported = await get("export", api.admin);
+    assert.equal(exported.status, 200);
+    assert.equal(exported.data.answers.length, 2);
+    assert.equal(Object.keys(exported.data.answers[0].responses).length, exported.data.questions.length);
+    assert.equal(exported.data.individuals.length, 2);
+  });
+});

@@ -181,3 +181,32 @@ h1 { margin: 0; font-size: clamp(42px, 6vw, 68px); font-weight: 650; letter-spac
   .page-footer { flex-direction: column; padding-top: 22px; }
 }
 
+
+.report-tools { display: flex; flex-wrap: wrap; gap: 9px; }
+.sensitivity { display: grid; gap: 9px; min-width: 0; }
+.sensitivity h4 { margin: 0; }
+.sensitivity-factor { min-width: 0; padding: 9px 12px; border-radius: 9px; background: rgba(16,26,45,.72); font-size: 13px; }
+.sensitivity-factor summary { cursor: pointer; }
+.table-scroll { overflow-x: auto; }
+.table-scroll td { white-space: nowrap; }
+
+/* Reports are shown only on paper (or in the PDF saved from the print window). */
+#print-report { display: none; }
+@media print {
+  @page { margin: 14mm; }
+  body.printing { background: #fff; color: #111; }
+  body.printing > :not(#print-report) { display: none !important; }
+  body.printing #print-report { display: block; font-size: 11pt; line-height: 1.4; }
+  #print-report h1 { margin: 0 0 8pt; font-size: 17pt; }
+  #print-report h2 { margin: 14pt 0 6pt; font-size: 12.5pt; break-after: avoid; }
+  #print-report p { margin: 0 0 5pt; }
+  #print-report table { width: 100%; border-collapse: collapse; font-size: 9.5pt; }
+  #print-report th, #print-report td { padding: 3pt 5pt; border: 1px solid #999; text-align: left; vertical-align: top; overflow-wrap: break-word; }
+  #print-report th:first-child { white-space: nowrap; }
+  #print-report tr { break-inside: avoid; }
+}
+
+/* Wide result tables scroll inside their card instead of stretching the page on narrow screens. */
+.research-list { grid-template-columns: minmax(0, 1fr); }
+.research-row, .admin-results, .individual-result { min-width: 0; }
+.admin-results table { display: block; max-width: 100%; overflow-x: auto; }

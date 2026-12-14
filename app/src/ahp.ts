@@ -303,12 +303,31 @@ export function consistencyReport(
   return report;
 }
 
+export interface HierarchyLeaf {
+  id: string;
+  title: string;
+  criterionId: string;
+  /** Weight inside its criterion; 1 when the criterion has no subcriteria. */
+  localWeight: number;
+  /** Local priority or rating value of every alternative on this leaf, keyed by alternative id. */
+  scores: Record<string, number>;
+}
+
 /** Calculates one complete expert questionnaire against a fixed hierarchy version. */
 export function calculateHierarchyPriority(
   nodes: CalculationNode[],
   method: "pairwise" | "rating_1_7",
   responses: Record<string, number>,
 ): IndividualHierarchyResult {
+  return evaluateHierarchy(nodes, method, responses).result;
+}
+
+/** The result together with the intermediate weights and local scores (used by the sensitivity analysis). */
+export function evaluateHierarchy(
+  nodes: CalculationNode[],
+  method: "pairwise" | "rating_1_7",
+  responses: Record<string, number>,
+): { result: IndividualHierarchyResult; criteria: Array<{ id: string; title: string; weight: number }>; leaves: HierarchyLeaf[] } {
   const childrenOf = (parentId: string) => nodes.filter((node) => node.parent_id === parentId).sort((a, b) => a.position - b.position);
   const goal = nodes.find((node) => node.node_type === "goal" && node.parent_id === null);
   if (!goal) throw new AHPValidationError("В версии исследования не задана цель.");
@@ -346,19 +365,22 @@ export function calculateHierarchyPriority(
   };
 
   const topWeights = localPriorities("criteria", goal, criteria);
-  const leaves: Array<{ node: CalculationNode; weight: number }> = [];
+  const leaves: Array<{ node: CalculationNode; weight: number; criterionId: string; localWeight: number }> = [];
   criteria.forEach((criterion, index) => {
     const subcriteria = childrenOf(criterion.id).filter((node) => node.node_type === "subcriterion");
-    if (!subcriteria.length) leaves.push({ node: criterion, weight: topWeights[index] });
+    if (!subcriteria.length) leaves.push({ node: criterion, weight: topWeights[index], criterionId: criterion.id, localWeight: 1 });
     else {
       const local = localPriorities("subcriteria", criterion, subcriteria);
-      subcriteria.forEach((subcriterion, subIndex) => leaves.push({ node: subcriterion, weight: topWeights[index] * local[subIndex] }));
+      subcriteria.forEach((subcriterion, subIndex) => leaves.push({ node: subcriterion, weight: topWeights[index] * local[subIndex], criterionId: criterion.id, localWeight: local[subIndex] }));
     }
   });
 
   const alternativeInfo = new Map<string, { id: string; title: string }>();
   const scores = new Map<string, number>();
-  for (const { node: leaf, weight } of leaves) {
+  const leafDetails: HierarchyLeaf[] = [];
+  for (const { node: leaf, weight, criterionId, localWeight } of leaves) {
+    const leafScores: Record<string, number> = {};
+    leafDetails.push({ id: leaf.id, title: leaf.title, criterionId, localWeight, scores: leafScores });
     const alternatives = childrenOf(leaf.id).filter((node) => node.node_type === "alternative");
     if (alternatives.length < 2) throw new AHPValidationError(`Для критерия «${leaf.title}» нужно не менее двух альтернатив.`);
     for (const alternative of alternatives) {
@@ -370,6 +392,7 @@ export function calculateHierarchyPriority(
       const local = localPriorities("alternatives", leaf, alternatives);
       alternatives.forEach((alternative, index) => {
         const id = alternative.alternative_id ?? alternative.title;
+        leafScores[id] = local[index];
         scores.set(id, (scores.get(id) ?? 0) + weight * local[index]);
       });
     } else {
@@ -378,6 +401,7 @@ export function calculateHierarchyPriority(
         const rating = responses[key];
         if (!Number.isInteger(rating)) throw new AHPValidationError(`Отсутствует оценка объекта «${alternative.title}» по критерию «${leaf.title}».`);
         const id = alternative.alternative_id ?? alternative.title;
+        leafScores[id] = ratingToValue(rating);
         scores.set(id, (scores.get(id) ?? 0) + weight * ratingToValue(rating));
       });
     }
@@ -387,9 +411,13 @@ export function calculateHierarchyPriority(
   const values = entries.map((item) => scores.get(item.id) ?? 0);
   const ranks = ranksFromScores(values);
   return {
-    criterionWeights: leaves.map(({ node, weight }) => ({ id: node.id, title: node.title, weight })),
-    alternatives: entries.map((item, index) => ({ ...item, score: values[index], rank: ranks[index] })),
-    comparisonMatrices: matrices,
+    result: {
+      criterionWeights: leaves.map(({ node, weight }) => ({ id: node.id, title: node.title, weight })),
+      alternatives: entries.map((item, index) => ({ ...item, score: values[index], rank: ranks[index] })),
+      comparisonMatrices: matrices,
+    },
+    criteria: criteria.map((criterion, index) => ({ id: criterion.id, title: criterion.title, weight: topWeights[index] })),
+    leaves: leafDetails,
   };
 }
 

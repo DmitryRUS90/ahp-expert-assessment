@@ -7,6 +7,7 @@ import { authRoutes } from "./routes/auth";
 import { workspaceRoutes } from "./routes/workspaces";
 import { assignmentRoutes } from "./routes/assignments";
 import { resultRoutes } from "./routes/results";
+import { reportRoutes } from "./routes/reports";
 import { mediaRoutes } from "./routes/media";
 import { researchRoutes } from "./routes/researches";
 
@@ -20,7 +21,7 @@ export default {
     if (url.pathname.startsWith("/api/") && !/^\/api\/(auth|setup)\/|^\/api\/health$/.test(url.pathname) && (await currentUser(request, env))?.must_change_password) {
       return json({ error: "Сначала смените временный пароль.", code: "password_change_required" }, 403);
     }
-    for (const handle of [systemRoutes, authRoutes, workspaceRoutes, assignmentRoutes, resultRoutes, researchRoutes, mediaRoutes]) {
+    for (const handle of [systemRoutes, authRoutes, workspaceRoutes, assignmentRoutes, resultRoutes, reportRoutes, researchRoutes, mediaRoutes]) {
       const response = await handle(request, env, url);
       if (response) return response;
     }

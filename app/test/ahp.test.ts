@@ -3,8 +3,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AHPValidationError, aggregateAIP, analyzePairwiseMatrix, calculateHierarchyPriority, consistencyReport,
-  kendallsW, ratingToValue, summarizeIndividualResults, type CalculationNode,
+  evaluateHierarchy, kendallsW, ratingToValue, summarizeIndividualResults, type CalculationNode,
 } from "../src/ahp.ts";
+import { analyzeSensitivity } from "../src/sensitivity.ts";
 
 const close = (actual: number, expected: number, tolerance = 1e-9, message = "") =>
   assert.ok(Math.abs(actual - expected) <= tolerance, `${message} expected ${expected}, got ${actual}`);
@@ -116,4 +117,85 @@ test("Kendall W is 1 for identical rankings, 0 for opposite ones and undefined f
   close(kendallsW([[1, 2, 3], [1, 2, 3]])!, 1);
   close(kendallsW([[1, 2, 3], [3, 2, 1]])!, 0);
   assert.equal(kendallsW([[1, 2, 3]]), null);
+});
+
+/** Answers for the rating method: pairwise value per criteria pair and a rating per criterion and object. */
+function ratingProfile(criteria: Array<string | [string, string[]]>, alternatives: string[], pair: (first: string, second: string) => number, rating: (leaf: string, object: string) => number) {
+  const nodes = hierarchy(criteria, alternatives);
+  const responses: Record<string, number> = {};
+  const siblings = (parent: string, type: string) => nodes.filter((node) => node.parent_id === parent && node.node_type === type);
+  for (const [parent, type] of [["goal", "criterion"], ...nodes.filter((node) => node.node_type === "criterion").map((node) => [node.id, "subcriterion"])]) {
+    const items = siblings(parent, type);
+    items.forEach((first, i) => items.slice(i + 1).forEach((second) => { responses[`pairwise:${parent}:${first.id}:${second.id}`] = pair(first.id, second.id); }));
+  }
+  for (const node of nodes.filter((item) => item.node_type === "alternative")) responses[`rating:${node.parent_id}:${node.id}`] = rating(node.parent_id!, node.title);
+  return evaluateHierarchy(nodes, "rating_1_7", responses);
+}
+
+test("12.1.10: a leader that is better on every criterion stays leader at any weight", () => {
+  const profile = ratingProfile(["K1", "K2", "K3"], ["X", "Y"], () => 3, (_, object) => object === "X" ? 6 : 2);
+  const report = analyzeSensitivity([profile]);
+  assert.equal(report.factors.length, 3);
+  for (const factor of report.factors) {
+    assert.deepEqual(factor.leaderChanges, []);
+    assert.equal(factor.orderChangeCount, 0);
+    for (const scenario of factor.scenarios) assert.deepEqual(scenario.ranks, [1, 2]);
+  }
+});
+
+test("12.1.10: the leader changes exactly where the weight crosses the threshold", () => {
+  // X scores (1, 0) and Y (1/3, 2/3) on K1 and K2, so X(t) = t and Y(t) = 2/3 − t/3 cross at t = 0.5.
+  const profile = ratingProfile(["K1", "K2"], ["X", "Y"], () => 3, (leaf, object) => object === "X" ? (leaf === "K1" ? 7 : 1) : (leaf === "K1" ? 3 : 5));
+  const [first, second] = analyzeSensitivity([profile]).factors;
+  close(first.baseWeight, 0.75);
+  assert.equal(first.leaderChanges.length, 1);
+  close(first.leaderChanges[0].weight, 0.5);
+  assert.deepEqual([first.leaderChanges[0].from, first.leaderChanges[0].to], [["Y"], ["X"]]);
+  close(second.leaderChanges[0].weight, 0.5);
+  assert.deepEqual([second.leaderChanges[0].from, second.leaderChanges[0].to], [["X"], ["Y"]]);
+  assert.equal(first.orderChangeCount, 1);
+});
+
+test("sensitivity reproduces the published result at the current weights and the pure criterion at weight 1", () => {
+  const criteria: Array<string | [string, string[]]> = [["K1", ["a", "b", "c"]], "K2", "K3"];
+  const objects = ["X", "Y", "Z", "W"];
+  let seed = 7;
+  const next = (n: number) => { seed = (seed * 48271) % 2147483647; return seed % n; };
+  const scale = [1 / 5, 1 / 3, 1 / 2, 1, 2, 3, 5];
+  const profiles = Array.from({ length: 5 }, () => ratingProfile(criteria, objects, () => scale[next(7)], () => 1 + next(7)));
+  const group = summarizeIndividualResults(profiles.map((profile) => profile.result));
+  const report = analyzeSensitivity(profiles);
+  assert.deepEqual(report.factors.map((factor) => factor.title), ["K1", "K2", "K3", "a", "b", "c"]);
+  report.alternatives.forEach((item, i) => close(item.score, group.alternatives[i].score));
+  for (const factor of report.factors) {
+    const current = factor.scenarios.find((scenario) => scenario.isBase)!;
+    current.scores.forEach((score, i) => close(score, group.alternatives[i].score, 1e-9, factor.title));
+    // Leaders reported between change points agree with the direct scenario calculations.
+    for (const scenario of factor.scenarios) {
+      const passed = factor.leaderChanges.filter((change) => change.weight < scenario.weight - 1e-9).at(-1);
+      const onPoint = factor.leaderChanges.some((change) => Math.abs(change.weight - scenario.weight) <= 1e-9);
+      const expected = passed ? passed.to : factor.leaderChanges[0]?.from;
+      if (!expected || onPoint) continue;
+      const best = Math.min(...scenario.ranks);
+      assert.deepEqual(objects.filter((_, i) => scenario.ranks[i] === best), expected, `${factor.title} at ${scenario.weight}`);
+    }
+  }
+  const pure = report.factors[1].scenarios.at(-1)!;
+  objects.forEach((object, i) => close(pure.scores[i], sum(profiles.map((profile) => profile.leaves.find((leaf) => leaf.id === "K2")!.scores[object])) / profiles.length));
+  // Brute force over a fine grid finds the same leader changes as the exact calculation.
+  const k1 = report.factors[0];
+  const shiftedLeader = (t: number) => {
+    const base = k1.baseWeight;
+    const totals = objects.map((object) => sum(profiles.map((profile) => {
+      const w = profile.criteria.map((criterion) => criterion.weight);
+      const target = t >= base ? [1, 0, 0] : [0, w[1] / (w[1] + w[2]), w[2] / (w[1] + w[2])];
+      const step = t >= base ? (t - base) / (1 - base) : (base - t) / base;
+      const moved = w.map((value, i) => value + step * (target[i] - value));
+      return sum(profile.criteria.map((criterion, c) => moved[c] * sum(profile.leaves.filter((leaf) => leaf.criterionId === criterion.id).map((leaf) => leaf.localWeight * leaf.scores[object]))));
+    })));
+    return objects[totals.indexOf(Math.max(...totals))];
+  };
+  let switches = 0;
+  for (let step = 1; step <= 4000; step += 1) if (shiftedLeader(step / 4000) !== shiftedLeader((step - 1) / 4000)) switches += 1;
+  assert.equal(switches, k1.leaderChanges.length);
 });
