@@ -56,8 +56,28 @@ export async function editorView(ctx, researchId) {
     } });
   const objects = h("ol", { class: "objects" });
   const imageNote = h("p", { class: "hint" });
+  // Files are placed in the order of their names (2 before 10), one per object.
+  const bulk = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp", multiple: true, onchange: () => {
+    const files = [...bulk.files].sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
+    bulk.value = "";
+    if (files.length > 200) { toast("Не больше 200 объектов.", true); return; }
+    const large = files.filter((item) => item.size > 5 * 1024 * 1024);
+    if (large.length) { toast(`Больше 5 МБ: ${large.map((item) => item.name).join(", ")}. Уменьшите эти файлы и выберите снова.`, true); return; }
+    files.forEach((chosen, index) => {
+      const item = drafts[index] ??= { id: null, title: `Объект ${index + 1}`, hasImage: false, imageUrl: null };
+      // A name typed by the administrator stays; a default one is replaced by the file name.
+      if (/^Объект \d+$/.test(item.title)) item.title = chosen.name.replace(/\.[^.]+$/, "").slice(0, 180) || item.title;
+      item.file = chosen;
+      item.previewUrl = URL.createObjectURL(chosen);
+    });
+    count.value = String(drafts.length);
+    changed = true;
+    drawObjects();
+  } });
+  const bulkButton = h("label", { class: "btn file-button" }, "Выбрать все фото сразу", bulk);
 
   function drawObjects() {
+    bulkButton.hidden = presentation !== "image";
     const withImage = drafts.filter((item) => item.file || item.hasImage).length;
     imageNote.textContent = presentation === "image" ? `Изображения: ${withImage} из ${drafts.length}. JPEG, PNG или WebP до 5 МБ; для запуска нужны все.` : "";
     objects.replaceChildren(...drafts.map((item, index) => {
@@ -103,7 +123,7 @@ export async function editorView(ctx, researchId) {
       h("p", { class: "hint" }, "Каждая строка — критерий. Строка с двумя пробелами в начале (или Tab) — его подкритерий."), criteria),
     h("section", { class: "card stack" },
       h("div", { class: "card-head" }, h("h2", {}, "Сравниваемые объекты"), h("label", { class: "inline-field" }, "Количество ", count)),
-      field("Как показывать объекты", images), objects, imageNote),
+      field("Как показывать объекты", images), bulkButton, objects, imageNote),
     h("div", { class: "action-bar" },
       actionButton("Сохранить черновик", async () => {
         const result = await save();

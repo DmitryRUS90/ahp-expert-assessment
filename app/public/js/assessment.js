@@ -26,18 +26,22 @@ export async function myResearchesView(ctx) {
 }
 
 const strengthWord = (n) => (n <= 3 ? "чуть-чуть" : n <= 5 ? "заметно" : n <= 7 ? "намного" : "абсолютно");
-const sectionOf = (question) => (question.comparisonKind === "criteria" ? "criteria" : question.key.split(":")[1]);
+const sectionOf = (question) => (question.comparisonKind === "criteria" ? "criteria" : question.type === "rating" ? `object:${question.itemId}` : question.key.split(":")[1]);
 const quoted = (title) => title.match(/«(.*)»/)?.[1] ?? title;
 
-/** Groups the flat question list: criteria comparisons first, then one section per final criterion. */
+/**
+ * Groups the flat question list: criteria comparisons first. Then, on the scale 1–7, one section per object with all
+ * final criteria under its picture; with pairwise comparisons, one section per final criterion.
+ */
 function makeSections(questions) {
   const sections = new Map();
   for (const question of questions) {
     const id = sectionOf(question);
     if (!sections.has(id)) {
-      const name = id === "criteria" ? "Важность критериев" : question.type === "rating" ? question.groupTitle : quoted(question.groupTitle);
-      const heading = id === "criteria" ? "Что важнее при выборе?" : question.type === "rating" ? `Насколько объект соответствует критерию «${name}»?` : `Что лучше по критерию «${name}»?`;
-      sections.set(id, { id, name, heading, questions: [] });
+      const object = question.type === "rating";
+      const name = id === "criteria" ? "Важность критериев" : object ? question.itemTitle : quoted(question.groupTitle);
+      const heading = id === "criteria" ? "Что важнее при выборе?" : object ? name : `Что лучше по критерию «${name}»?`;
+      sections.set(id, { id, name, heading, object, image: object ? question.itemImageUrl : undefined, questions: [] });
     }
     sections.get(id).questions.push(question);
   }
@@ -110,6 +114,10 @@ export async function assessmentView(ctx, assignmentId) {
   const bar = h("div", { class: "q-progress" });
   const heading = h("h1");
   const list = h("div", { class: "q-list" });
+  // Kept apart from the list, so the picture does not reload after every answer.
+  const figure = h("div", { class: "q-figure", hidden: true });
+  const scaleNote = h("p", { class: "hint", hidden: true }, "1 — не соответствует критерию, 7 — полностью соответствует.");
+  let shownSection = null;
   const notes = h("div", { class: "stack" });
   const nav = h("div", { class: "q-nav" });
 
@@ -128,10 +136,12 @@ export async function assessmentView(ctx, assignmentId) {
 
   function goTo(question, focus = false) {
     clearTimeout(advanceTimer);
+    const moved = sectionOf(question) !== sectionOf(current);
     current = question;
     draw();
     const card = list.querySelector(".q.current");
-    card?.scrollIntoView({ block: "nearest" });
+    if (moved) window.scrollTo(0, 0);
+    else card?.scrollIntoView({ block: "nearest" });
     if (focus) card?.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
   }
 
@@ -157,7 +167,9 @@ export async function assessmentView(ctx, assignmentId) {
       })),
       h("button", { type: "button", class: "link", onclick: instructions }, "Как отвечать?"));
     bar.replaceChildren(
-      h("div", { class: "q-progress-text" }, h("span", {}, `${sections[sectionIndex()]?.name} · ${flat.indexOf(current) + 1} из ${flat.length}`), h("button", { type: "button", class: "link", onclick: instructions }, "Как отвечать?")),
+      h("div", { class: "q-progress-text" }, h("span", {}, sections[sectionIndex()]?.object
+        ? `Объект ${sections.slice(0, sectionIndex() + 1).filter((item) => item.object).length} из ${sections.filter((item) => item.object).length}`
+        : `${sections[sectionIndex()]?.name} · ${flat.indexOf(current) + 1} из ${flat.length}`), h("button", { type: "button", class: "link", onclick: instructions }, "Как отвечать?")),
       progress(done, flat.length));
   }
 
@@ -204,11 +216,9 @@ export async function assessmentView(ctx, assignmentId) {
   function ratingCard(question) {
     const value = answers[question.key];
     return [
-      h("div", { class: "rated" }, picture(question.itemImageUrl, question.itemTitle), h("strong", {}, question.itemTitle)),
-      h("div", { class: "strength" },
-        h("div", { class: "scale scale-7", role: "group", "aria-label": `${question.itemTitle}: оценка от 1 до 7` }, [1, 2, 3, 4, 5, 6, 7].map((n) => chip(String(n), value === n,
-          () => { answer(question, n); goTo(question); advance(question); }))),
-        h("div", { class: "scale-ends", "aria-hidden": "true" }, h("span", {}, "не соответствует"), h("span", {}, "полностью соответствует"))),
+      h("h2", { class: "q-criterion" }, question.groupTitle),
+      h("div", { class: "scale scale-7", role: "group", "aria-label": `${question.groupTitle}: оценка от 1 до 7` }, [1, 2, 3, 4, 5, 6, 7].map((n) => chip(String(n), value === n,
+        () => { answer(question, n); goTo(question); advance(question); }))),
     ];
   }
 
@@ -240,21 +250,35 @@ export async function assessmentView(ctx, assignmentId) {
     const next = sections[index + 1];
     const left = flat.filter((item) => !isAnswered(item)).length;
     const submit = editable && h("button", { type: "button", class: `btn ${next ? "" : "btn-primary"} submit`, onclick: submitForm }, "Отправить анкету");
+    // An object is one screen with all its criteria, so "Назад" and "Далее" step over the whole of it.
+    const stepTo = (direction) => {
+      if (!sections[index].object) return flat[at + direction];
+      return direction > 0 ? next?.questions[0] : sections[index - 1]?.questions[0];
+    };
+    const previous = stepTo(-1);
+    const following = stepTo(1);
     nav.replaceChildren();
     add(nav, [
       h("span", { class: "muted small nav-note" }, !editable ? "" : left ? `Осталось ${left} ${plural(left, "вопрос", "вопроса", "вопросов")}. Ответы сохраняются сами.` : "Все вопросы отвечены."),
       h("div", { class: "button-row wide-only" }, next ? [submit && left === 0 ? submit : null, h("button", { type: "button", class: "btn btn-primary", onclick: () => goTo(next.questions.find((item) => !isAnswered(item)) ?? next.questions[0]) }, `Далее: ${next.name} →`)] : submit),
       // On a phone there is one question per screen.
       h("div", { class: "button-row narrow-only" },
-        h("button", { type: "button", class: "btn", disabled: at === 0, onclick: () => goTo(flat[at - 1]) }, "Назад"),
-        at < flat.length - 1 ? h("button", { type: "button", class: "btn btn-primary grow", onclick: () => goTo(flat[at + 1]) }, "Далее")
+        h("button", { type: "button", class: "btn", disabled: !previous, onclick: () => goTo(previous) }, "Назад"),
+        following ? h("button", { type: "button", class: "btn btn-primary grow", onclick: () => goTo(following) }, "Далее")
           : editable ? h("button", { type: "button", class: "btn btn-primary grow", onclick: submitForm }, "Отправить") : null),
-      editable && left === 0 && at < flat.length - 1 ? h("button", { type: "button", class: "btn btn-soft narrow-only", onclick: submitForm }, "Отправить анкету") : null]);
+      editable && left === 0 && following ? h("button", { type: "button", class: "btn btn-soft narrow-only", onclick: submitForm }, "Отправить анкету") : null]);
   }
 
   function draw() {
     const section = sections[sectionIndex()];
     heading.textContent = section?.heading ?? "";
+    if (section !== shownSection) {
+      shownSection = section;
+      figure.hidden = !section?.image;
+      figure.replaceChildren(...(section?.image ? [picture(section.image, section.name)] : []));
+    }
+    list.classList.toggle("all", Boolean(section?.object));
+    scaleNote.hidden = !section?.object;
     list.replaceChildren(...(section?.questions.flatMap((question, index) => card(question, index, section)).filter(Boolean) ?? []));
     drawSide(); drawNotes(); drawNav();
   }
@@ -300,7 +324,7 @@ export async function assessmentView(ctx, assignmentId) {
       h("header", { class: "topbar q-top" }, brand(), back("#/", ctx.workspace ? "Исследования" : "Мои исследования"), h("span", { class: "q-name" }, data.assignment.title), status,
         !editable && (data.submitted || data.status === "closed") ? h("a", { class: "btn btn-soft", href: `#/my/${assignmentId}/results` }, "Результаты") : null),
       h("main", { class: "page q-layout" }, side, h("div", { class: "q-main" }, bar,
-        flat.length ? [heading, list, notes, nav] : empty("В анкете нет вопросов."))),
+        flat.length ? [heading, figure, scaleNote, list, notes, nav] : empty("В анкете нет вопросов."))),
     ],
   };
 }
