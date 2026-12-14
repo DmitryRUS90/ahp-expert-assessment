@@ -1,8 +1,9 @@
 // Sensitivity view, XLSX workbook and the printable (PDF) reports.
 import { head, xlsxParts } from "./xlsx.js";
 
-const number = (value, digits = 4) => (value === null || value === undefined ? "н/д" : Number(value).toFixed(digits));
-const weightText = (value) => Number(value).toFixed(3);
+// Numbers in text use the Russian decimal comma; spreadsheet cells keep real numbers.
+const number = (value, digits = 4) => (value === null || value === undefined ? "н/д" : Number(value).toFixed(digits).replace(".", ","));
+const weightText = (value) => number(value, 3);
 const names = (list) => list.map((title) => `«${title}»`).join(" и ");
 const dateTime = (iso) => (iso ? new Date(iso).toLocaleString("ru-RU") : "—");
 const METHOD = { pairwise: "Попарные сравнения по шкале Саати", rating_1_7: "Рейтинговая шкала 1–7 (нормированное значение (r − 1) / 6), веса критериев — попарные сравнения" };
