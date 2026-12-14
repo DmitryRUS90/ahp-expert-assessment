@@ -269,3 +269,48 @@ describe("reports and sensitivity", () => {
     assert.equal(exported.data.individuals.length, 2);
   });
 });
+
+describe("public link to results", () => {
+  const answerAll = async (person, id) => {
+    const form = await api.questionnaire(person, id);
+    await form.save(form.answers((index, key) => (key.startsWith("pairwise") ? 3 : 1 + (index % 7))));
+    assert.equal((await form.submit()).status, 200);
+  };
+
+  test("only the administrator shares a published result; the link shows no experts and can be revoked", async () => {
+    const experts = [await api.expert(), await api.expert(), await api.expert()];
+    const id = await api.research({ experts, criteria: ["K1", "K2"] });
+    const share = (method, cookie) => api.request(method, `/api/researches/${id}/share`, { cookie });
+    assert.equal((await share("POST", api.admin)).status, 409);
+    for (const person of experts) await answerAll(person, id);
+    assert.equal((await share("POST", experts[0].cookie)).status, 403);
+    assert.equal((await share("GET", undefined)).status, 401);
+
+    const created = await share("POST", api.admin);
+    assert.equal(created.status, 200);
+    const { token } = created.data.link;
+    assert.equal((await share("POST", api.admin)).data.link.token, token);
+
+    const open = await api.request("GET", `/api/public/results/${token}`);
+    assert.equal(open.status, 200);
+    assert.equal(open.data.composition.included, 3);
+    assert.ok("min" in open.data.result.alternatives[0]);
+    const text = JSON.stringify(open.data);
+    for (const secret of [...experts.flatMap((item) => [item.login, item.id]), id]) assert.ok(!text.includes(secret), secret);
+
+    assert.equal((await share("DELETE", api.admin)).data.link, null);
+    assert.equal((await api.request("GET", `/api/public/results/${token}`)).status, 404);
+  });
+
+  test("with fewer than three experts the spread is not published; deleting the research drops the link", async () => {
+    const person = await api.expert();
+    const id = await api.research({ experts: [person] });
+    await answerAll(person, id);
+    const { token } = (await api.request("POST", `/api/researches/${id}/share`, { cookie: api.admin })).data.link;
+    const open = await api.request("GET", `/api/public/results/${token}`);
+    assert.equal(open.status, 200);
+    assert.ok(!("min" in open.data.result.alternatives[0]));
+    assert.equal((await api.request("DELETE", `/api/researches/${id}`, { cookie: api.admin })).status, 200);
+    assert.equal((await api.request("GET", `/api/public/results/${token}`)).status, 404);
+  });
+});

@@ -31,6 +31,7 @@ export async function researchRoutes(request: Request, env: Env, url: URL): Prom
       env.DB.prepare(`DELETE FROM individual_results WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
       env.DB.prepare(`DELETE FROM group_results WHERE calculation_run_id IN (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?)`).bind(researchId),
       env.DB.prepare("DELETE FROM publication_states WHERE research_id = ?").bind(researchId),
+      env.DB.prepare("DELETE FROM share_links WHERE research_id = ?").bind(researchId),
       env.DB.prepare("DELETE FROM calculation_runs WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?)").bind(researchId),
       env.DB.prepare(`DELETE FROM judgment_revisions WHERE judgment_id IN (SELECT j.id FROM judgments j JOIN evaluation_sessions s ON s.id = j.evaluation_session_id
         JOIN expert_assignments a ON a.id = s.assignment_id WHERE a.research_id = ?)`).bind(researchId),
