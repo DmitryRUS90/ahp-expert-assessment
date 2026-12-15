@@ -13,16 +13,12 @@
     {
       "binding": "DB",
       "database_name": "ahp-expert-assessment",
-      "database_id": "00000000-0000-0000-0000-000000000001",
+      "database_id": "30a275d3-2792-4bf4-ad33-2516db81a788",
       "migrations_dir": "migrations"
     }
   ],
-  "r2_buckets": [
-    {
-      "binding": "IMAGES",
-      "bucket_name": "ahp-expert-assessment-images"
-    }
-  ],
+  // Free Workers plan: 10 ms of CPU per request. Raise to 100000 after moving to the paid plan.
+  "vars": { "PBKDF2_ITERATIONS": "10000" },
   "triggers": {
     "crons": ["*/5 * * * *"]
   }

@@ -3,155 +3,17 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#101a2d" />
-    <title>Экспертная оценка — AHP</title>
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#171e28" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Экспертная оценка</title>
+    <link rel="icon" href="/logo.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
-    <main class="page">
-      <header class="topbar">
-        <a class="brand" href="/" aria-label="На главную">
-          <span class="brand-mark">A</span>
-          <span>Экспертная оценка</span>
-        </a>
-        <span class="method-tag">Метод анализа иерархий</span>
-      </header>
-
-      <section class="hero" aria-labelledby="page-title">
-        <p class="eyebrow">AHP · Saaty</p>
-        <h1 id="page-title">Решения, основанные<br />на экспертных оценках</h1>
-        <p class="hero-copy">
-          Платформа для проведения исследований, сравнения альтернатив и прозрачного расчёта приоритетов.
-        </p>
-        <div class="service-status" role="status" aria-live="polite">
-          <span class="status-dot" id="status-dot"></span>
-          <span id="status-text">Проверяем доступность сервиса…</span>
-        </div>
-      </section>
-
-      <section class="auth-panel" aria-labelledby="login-title">
-        <div>
-          <p class="eyebrow">Личный кабинет</p>
-          <h2 id="login-title">Вход для участников</h2>
-          <p class="auth-copy">Войдите, чтобы продолжить работу с исследованиями и оценками.</p>
-          <p id="auth-message" class="auth-message" role="status" aria-live="polite"></p>
-        </div>
-        <form id="login-form" class="login-form">
-          <label>Логин<input name="login" autocomplete="username" required minlength="3" maxlength="120" /></label>
-          <label>Пароль<input name="password" type="password" autocomplete="current-password" required maxlength="256" /></label>
-          <button type="submit">Войти</button>
-        </form>
-      </section>
-
-      <section id="bootstrap-panel" class="auth-panel bootstrap-panel" hidden aria-labelledby="bootstrap-title">
-        <div><p class="eyebrow">Первый запуск</p><h2 id="bootstrap-title">Создать администратора</h2><p class="auth-copy">Эта одноразовая форма доступна только при локальном запуске на этом компьютере.</p><p id="bootstrap-message" class="auth-message" role="status" aria-live="polite"></p></div>
-        <form id="bootstrap-form" class="login-form">
-          <label>Логин<input name="login" autocomplete="username" required minlength="3" maxlength="120" value="dmitryrus" /></label>
-          <label>Пароль<input name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="256" /></label>
-          <button type="submit">Создать и войти</button>
-        </form>
-      </section>
-
-      <section id="dashboard" class="dashboard" hidden aria-labelledby="dashboard-title">
-        <div class="dashboard-heading">
-          <div><p class="eyebrow">Рабочее пространство</p><h2 id="dashboard-title">Кабинет администратора</h2><p id="signed-in-as" class="auth-copy"></p></div>
-          <button id="logout-button" class="secondary-button" type="button">Выйти</button>
-        </div>
-        <p id="dashboard-message" class="auth-message" role="status" aria-live="polite"></p>
-        <div class="admin-grid">
-          <section class="admin-card">
-            <h3>Добавить эксперта</h3>
-            <p class="card-help">Для нового эксперта задайте пароль длиной не менее 12 символов. Чтобы прикрепить уже созданную учётную запись, введите её логин и оставьте пароль пустым. Пробелы в начале и конце логина удаляются.</p>
-            <form id="expert-form" class="stack-form">
-              <label>Логин<input name="login" required minlength="3" maxlength="120" /></label>
-              <label>Имя эксперта<input name="displayName" required maxlength="120" /></label>
-              <label>Пароль для нового аккаунта<input name="password" type="password" minlength="12" maxlength="256" autocomplete="new-password" /></label>
-              <button type="submit">Добавить эксперта</button>
-            </form>
-            <label class="search-label" for="expert-search">Поиск эксперта</label>
-            <input id="expert-search" type="search" placeholder="Логин или имя" />
-            <div id="expert-list" class="directory-list"></div>
-          </section>
-          <section class="admin-card">
-            <h3>Создать исследование</h3>
-            <form id="research-form" class="stack-form">
-              <label>Название<input name="title" required maxlength="200" /></label>
-              <label>Цель<textarea name="objective" rows="3" maxlength="4000" required></textarea></label>
-              <label>Метод оценивания<select name="method"><option value="rating_1_7">Рейтинговая шкала 1–7</option><option value="pairwise">Попарные сравнения AHP</option></select></label>
-              <label>Как показывать сравниваемые объекты<select name="presentation"><option value="image">Изображения</option><option value="text">Только подписи объектов</option></select></label>
-              <fieldset class="expert-picker">
-                <legend>Назначить экспертов</legend>
-                <input id="research-expert-search" type="search" placeholder="Поиск по имени или логину" aria-label="Поиск экспертов для исследования" />
-                <p id="research-expert-count" class="card-help">Выбрано: 0</p>
-                <div id="research-expert-selected" class="expert-selected"></div>
-                <div id="research-expert-selection" class="expert-selection"></div>
-                <div id="research-expert-checklist" class="expert-checklist"></div>
-              </fieldset>
-              <label>Часовой пояс<input name="timezone" required maxlength="80" /></label>
-              <label>Открыть оценивание<input name="opensAt" type="datetime-local" /></label>
-              <label>Закрыть оценивание<input name="closesAt" type="datetime-local" /></label>
-              <button type="submit">Создать черновик</button>
-            </form>
-          </section>
-        </div>
-        <section id="expert-home" class="admin-card expert-home" hidden><h3>Назначенные исследования</h3><div id="my-assignments" class="research-list"></div>
-          <section id="assessment-panel" class="assessment-panel" hidden>
-            <div class="editor-heading"><div><p class="eyebrow">Анкета эксперта</p><h3 id="assessment-title"></h3></div><button id="close-assessment" class="secondary-button" type="button">К списку</button></div>
-            <aside id="assessment-instructions" class="assessment-instructions" aria-label="Инструкция"></aside>
-            <p id="assessment-status" class="auth-message" role="status" aria-live="polite"></p>
-            <div id="assessment-questions" class="assessment-questions"></div>
-            <section id="assessment-results" class="assessment-results" hidden aria-live="polite"></section>
-            <div class="editor-actions assessment-actions"><button id="save-assessment" type="button">Сохранить черновик</button><button id="submit-assessment" class="secondary-button" type="button">Отправить анкету</button></div>
-          </section>
-        </section>
-        <dialog id="expert-edit-dialog" class="app-dialog">
-          <form id="expert-edit-form" class="stack-form">
-            <h3>Редактировать эксперта</h3>
-            <p class="card-help">Логин и имя принадлежат общей учётной записи, поэтому изменения отразятся во всех рабочих пространствах этого пользователя.</p>
-            <input name="id" type="hidden" />
-            <label>Логин<input name="login" required minlength="3" maxlength="120" /></label>
-            <label>Имя<input name="displayName" required maxlength="120" /></label>
-            <div class="editor-actions"><button type="button" class="secondary-button" id="cancel-expert-edit">Отмена</button><button type="submit">Сохранить</button></div>
-          </form>
-        </dialog>
-        <section class="admin-card research-list-card"><h3>Исследования</h3><div id="research-list" class="research-list"></div></section>
-        <section id="research-editor" class="admin-card research-editor" hidden>
-          <div class="editor-heading"><div><p class="eyebrow">Черновик</p><h3 id="editor-title">Структура исследования</h3></div><button id="close-editor" class="secondary-button" type="button">Закрыть</button></div>
-          <form id="structure-form" class="stack-form">
-            <label>Цель исследования<input name="goal" required maxlength="180" /></label>
-            <label>Представление сравниваемых объектов<select name="presentation"><option value="image">Изображения</option><option value="text">Только подписи объектов</option></select></label>
-            <label>Критерии<textarea name="criteria" rows="8" required placeholder="Критерий 1&#10;  Подкритерий 1.1&#10;  Подкритерий 1.2&#10;Критерий 2"></textarea></label>
-            <p class="card-help">Каждая строка без отступа — критерий. Строки с отступом в два пробела — его подкритерии. Если подкритериев нет, критерий сам становится конечным. Уровень вложенности — один.</p>
-            <label>Количество сравниваемых объектов<input id="alternative-count" type="number" min="2" max="200" step="1" value="2" required /></label>
-            <div id="alternative-items" class="alternative-items"></div>
-            <p id="alternative-image-summary" class="card-help"></p>
-            <p class="card-help">Для каждого объекта укажите подпись и загрузите изображение JPEG, PNG или WebP размером до 5 МБ. Один и тот же набор изображений будет показан по каждому конечному критерию.</p>
-            <div class="editor-actions"><button type="submit">Сохранить структуру</button><button id="activate-research" class="secondary-button" type="button">Запустить оценивание</button></div>
-          </form>
-        </section>
-      </section>
-
-      <section class="mode-grid" aria-label="Режимы оценивания">
-        <article class="mode-card">
-          <span class="mode-index">01</span>
-          <h2>Попарные сравнения</h2>
-          <p>Эксперт сопоставляет критерии или альтернативы по относительной значимости.</p>
-          <span class="mode-foot">Веса · CR · ранжирование</span>
-        </article>
-        <article class="mode-card featured">
-          <span class="mode-index">02</span>
-          <h2>Оценка по шкале 1–7</h2>
-          <p>Эксперт оценивает соответствие каждого объекта критерию на линейной шкале.</p>
-          <span class="mode-foot">Быстро · понятно · сопоставимо</span>
-        </article>
-      </section>
-
-      <footer class="page-footer">
-        <div><strong>Разработчик: Калков Дмитрий, 2026 г.</strong><br />Индивидуальные оценки доступны только их авторам; групповой результат открывается после завершения исследования.</div>
-        <div class="developer-contacts"><strong>Контактная информация</strong><br />Электронная почта: <a href="mailto:DmitreyRUS@yandex.ru">DmitreyRUS@yandex.ru</a><br />Telegram: <a href="https://t.me/dmitryrus90" target="_blank" rel="noopener noreferrer">@dmitryrus90</a><br />GitHub: <a href="https://github.com/DmitryRUS90" target="_blank" rel="noopener noreferrer">DmitryRUS90</a></div>
-      </footer>
-    </main>
+    <div id="app"><p class="loading">Загрузка…</p></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <noscript><p class="loading">Для работы сервиса нужен JavaScript.</p></noscript>
     <script type="module" src="/app.js"></script>
   </body>
 </html>
-
