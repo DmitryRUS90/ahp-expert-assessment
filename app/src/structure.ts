@@ -36,6 +36,7 @@ export async function saveStructure(request: Request, env: Env, research: Record
     ];
     const keepIds = alternativeRows.map((item) => item.id!);
     const removedAlternatives = [...oldAlternatives.values()].filter((item) => !keepIds.includes(item.id));
+    for (const removed of removedAlternatives) statements.push(env.DB.prepare("DELETE FROM alternative_images WHERE alternative_id = ?").bind(removed.id));
     for (const removed of removedAlternatives) statements.push(env.DB.prepare("DELETE FROM research_alternatives WHERE id = ? AND research_version_id = ?").bind(removed.id, versionId));
     for (const item of alternativeRows) if (oldAlternatives.has(item.id!)) statements.push(env.DB.prepare("UPDATE research_alternatives SET title = ? WHERE id = ? AND research_version_id = ?")
       .bind(`__editing_${item.id}`, item.id, versionId));
@@ -74,7 +75,6 @@ export async function saveStructure(request: Request, env: Env, research: Record
     statements.push(env.DB.prepare("UPDATE researches SET updated_at = ? WHERE id = ?").bind(now, researchId));
     statements.push(auditStatement(env, String(research.workspace_id), userId, "research.structure_saved", "research_version", versionId, { criteria: criteria.length, leafCriteria: leafCount, alternatives: alternativeRows.length }, now));
     await env.DB.batch(statements);
-    if (env.IMAGES) await Promise.all(removedAlternatives.filter((item) => item.image_object_key).map((item) => env.IMAGES.delete(String(item.image_object_key)).catch(() => undefined)));
     return json({ status: "saved", goal: goal.trim(), criteria: criteria.length, leafCriteria: leafCount, alternatives: alternativeRows.map((item, position) => ({ ...item, position, hasImage: oldAlternatives.get(item.id!)?.image_object_key != null, imageUrl: oldAlternatives.get(item.id!)?.image_object_key ? `/api/researches/${researchId}/alternatives/${item.id}/image` : null })) });
   } catch (error) {
     if (error instanceof AHPValidationError) return json({ error: error.message }, 422);

@@ -4,6 +4,12 @@ export const encoder = new TextEncoder();
 export const SESSION_SECONDS = 8 * 60 * 60;
 // Production Workers reject PBKDF2 above 100 000 iterations; local wrangler does not enforce this.
 export const PBKDF2_ITERATIONS = 100_000;
+// The free Workers plan allows 10 ms of CPU per request, so the cost can be lowered with the PBKDF2_ITERATIONS variable.
+const MIN_ITERATIONS = 10_000;
+export function iterationsFor(env: Env): number {
+  const value = Number(env.PBKDF2_ITERATIONS);
+  return Number.isInteger(value) && value >= MIN_ITERATIONS && value <= PBKDF2_ITERATIONS ? value : PBKDF2_ITERATIONS;
+}
 
 export function randomToken(bytes = 32): string {
   const data = crypto.getRandomValues(new Uint8Array(bytes));
@@ -15,17 +21,18 @@ export async function digest(value: string): Promise<string> {
   return btoa(String.fromCharCode(...new Uint8Array(data)));
 }
 
-export async function hashPassword(password: string): Promise<string> {
+export async function hashPassword(password: string, env: Env): Promise<string> {
+  const iterations = iterationsFor(env);
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS }, key, 256);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256);
   const toB64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
-  return `pbkdf2-sha256$${PBKDF2_ITERATIONS}$${toB64(salt)}$${toB64(new Uint8Array(bits))}`;
+  return `pbkdf2-sha256$${iterations}$${toB64(salt)}$${toB64(new Uint8Array(bits))}`;
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [algorithm, rounds, saltText, expectedText] = stored.split("$");
-  if (algorithm !== "pbkdf2-sha256" || Number(rounds) < 100_000 || !saltText || !expectedText) return false;
+  if (algorithm !== "pbkdf2-sha256" || Number(rounds) < MIN_ITERATIONS || Number(rounds) > PBKDF2_ITERATIONS || !saltText || !expectedText) return false;
   try {
     const fromB64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
     const salt = fromB64(saltText);

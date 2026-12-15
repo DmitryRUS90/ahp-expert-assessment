@@ -67,7 +67,7 @@ export async function workspaceRoutes(request: Request, env: Env, url: URL): Pro
     if (!validPassword(body?.password)) return json({ error: "Временный пароль должен быть не короче 12 символов." }, 422);
     const now = new Date().toISOString();
     await env.DB.batch([
-      env.DB.prepare("UPDATE user_accounts SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?").bind(await hashPassword(body.password), now, expertId),
+      env.DB.prepare("UPDATE user_accounts SET password_hash = ?, must_change_password = 1, updated_at = ? WHERE id = ?").bind(await hashPassword(body.password, env), now, expertId),
       env.DB.prepare("UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL").bind(now, expertId),
       env.DB.prepare("DELETE FROM login_attempts WHERE login_key = ?").bind(account.login.toLocaleLowerCase("ru-RU")),
       auditStatement(env, workspaceId, String(user.id), "expert.password_reset", "user", expertId, {}, now),
@@ -125,7 +125,7 @@ export async function workspaceRoutes(request: Request, env: Env, url: URL): Pro
         const statements: D1Statement[] = [];
         if (isNew) statements.push(env.DB.prepare(`INSERT INTO user_accounts (id, login, display_name, password_hash, is_active, must_change_password, created_at, updated_at)
           VALUES (?, ?, ?, ?, 1, 0, ?, ?)`)
-          .bind(account.id, login, body.displayName.trim(), await hashPassword(String(body.password)), now, now));
+          .bind(account.id, login, body.displayName.trim(), await hashPassword(String(body.password), env), now, now));
         statements.push(env.DB.prepare("INSERT INTO workspace_memberships (workspace_id, user_id, role, created_at) VALUES (?, ?, 'expert', ?)")
           .bind(workspaceId, account.id, now));
         statements.push(auditStatement(env, workspaceId, String(user.id), "expert.added", "user", account.id, { created: isNew }, now));
@@ -160,8 +160,10 @@ export async function workspaceRoutes(request: Request, env: Env, url: URL): Pro
           return json({ error: "Проверьте название, цель, часовой пояс, метод и сроки исследования." }, 422);
         }
         try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { return json({ error: "Указан неизвестный часовой пояс." }, 422); }
-        for (const expertId of expertIds as string[]) {
-          if (await workspaceRole(env, expertId, workspaceId) !== "expert") return json({ error: "В списке есть пользователь, который не является экспертом этого пространства." }, 422);
+        if ((expertIds as string[]).length) {
+          const ok = await env.DB.prepare(`SELECT COUNT(*) AS n FROM workspace_memberships WHERE workspace_id = ? AND role = 'expert' AND is_active = 1 AND user_id IN (SELECT value FROM json_each(?))`)
+            .bind(workspaceId, JSON.stringify(expertIds)).first<{ n: number }>();
+          if (Number(ok?.n ?? 0) !== (expertIds as string[]).length) return json({ error: "В списке есть пользователь, который не является экспертом этого пространства." }, 422);
         }
         const now = new Date().toISOString();
         const researchId = newId(), versionId = newId();

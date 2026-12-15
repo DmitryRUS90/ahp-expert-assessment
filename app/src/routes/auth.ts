@@ -23,7 +23,7 @@ export async function authRoutes(request: Request, env: Env, url: URL): Promise<
       const now = new Date().toISOString();
       const claim = randomToken();
       const userId = newId(), workspaceId = newId();
-      const passwordHash = await hashPassword(body.password);
+      const passwordHash = await hashPassword(body.password, env);
       const statements = [
         env.DB.prepare("INSERT INTO bootstrap_state (id) VALUES (1) ON CONFLICT(id) DO NOTHING"),
         env.DB.prepare("UPDATE bootstrap_state SET consumed_at = ? WHERE id = 1 AND consumed_at IS NULL").bind(claim),
@@ -106,7 +106,7 @@ export async function authRoutes(request: Request, env: Env, url: URL): Promise<
     const now = new Date().toISOString();
     const workspaces = await env.DB.prepare("SELECT workspace_id FROM workspace_memberships WHERE user_id = ?").bind(user.id).all<{ workspace_id: string }>();
     await env.DB.batch([
-      env.DB.prepare("UPDATE user_accounts SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?").bind(await hashPassword(next), now, user.id),
+      env.DB.prepare("UPDATE user_accounts SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?").bind(await hashPassword(next, env), now, user.id),
       // Every other device is signed out; this one stays.
       env.DB.prepare("UPDATE auth_sessions SET revoked_at = ? WHERE user_id = ? AND token_hash <> ? AND revoked_at IS NULL").bind(now, user.id, await digest(sessionToken(request)!)),
       ...(workspaces.results ?? []).map((row) => auditStatement(env, row.workspace_id, String(user.id), "user.password_changed", "user", String(user.id), {}, now)),

@@ -28,6 +28,6 @@ export interface R2Bucket {
 export interface Env {
   ASSETS: AssetsBinding;
   DB: D1Database;
-  IMAGES: R2Bucket;
+  PBKDF2_ITERATIONS?: string;
   BOOTSTRAP_TOKEN?: string;
 }

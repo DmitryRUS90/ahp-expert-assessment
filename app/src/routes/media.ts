@@ -3,12 +3,14 @@ import { json } from "../http";
 import { currentUser, safeImageExtension, sha256Base64 } from "../security";
 import { workspaceRole, auditStatement } from "../db";
 
+// One D1 row may hold 2 MB; the browser shrinks larger pictures before uploading.
+const MAX_IMAGE = 1_800_000;
+
 export async function mediaRoutes(request: Request, env: Env, url: URL): Promise<Response | null> {
   const imageRoute = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})\/alternatives\/([0-9a-f-]{32,36})\/image$/i);
   if (imageRoute && ["GET", "POST"].includes(request.method)) {
     const user = await currentUser(request, env);
     if (!user) return json({ error: "Требуется вход." }, 401);
-    if (!env.IMAGES) return json({ error: "Хранилище изображений не настроено." }, 503);
     const [, researchId, alternativeId] = imageRoute;
     const media = await env.DB.prepare(`SELECT r.workspace_id, r.status AS research_status, v.id AS version_id,
         a.title, a.image_object_key, a.image_content_type, a.image_size
@@ -22,18 +24,18 @@ export async function mediaRoutes(request: Request, env: Env, url: URL): Promise
       if (role !== "admin") return json({ error: "Недостаточно прав." }, role ? 403 : 404);
       if (media.research_status !== "draft") return json({ error: "Изображение можно менять только в черновике." }, 409);
       const contentLength = Number(request.headers.get("content-length") ?? 0);
-      if (contentLength > 5 * 1024 * 1024 + 128 * 1024) return json({ error: "Размер файла превышает 5 МБ." }, 413);
+      if (contentLength > MAX_IMAGE + 128 * 1024) return json({ error: "Размер файла превышает 1,8 МБ." }, 413);
       try {
         const form = await request.formData();
         const file = form.get("image");
-        if (!(file instanceof File) || file.size < 1 || file.size > 5 * 1024 * 1024) return json({ error: "Загрузите изображение размером не более 5 МБ." }, 422);
+        if (!(file instanceof File) || file.size < 1 || file.size > MAX_IMAGE) return json({ error: "Загрузите изображение размером не более 1,8 МБ." }, 422);
         const bytes = new Uint8Array(await file.arrayBuffer());
         const extension = safeImageExtension(file.type, bytes);
         if (!extension) return json({ error: "Поддерживаются только корректные изображения JPEG, PNG и WebP." }, 422);
-        const key = `research/${researchId}/alternatives/${alternativeId}/image`;
-        await env.IMAGES.put(key, bytes, { httpMetadata: { contentType: file.type }, customMetadata: { researchId, alternativeId } });
+        const key = "d1";
         const now = new Date().toISOString();
         await env.DB.batch([
+          env.DB.prepare("INSERT INTO alternative_images (alternative_id, bytes) VALUES (?, ?) ON CONFLICT(alternative_id) DO UPDATE SET bytes = excluded.bytes").bind(alternativeId, bytes),
           env.DB.prepare(`UPDATE research_alternatives SET image_object_key = ?, image_content_type = ?, image_size = ?, image_sha256 = ?, updated_at = ? WHERE id = ? AND research_version_id = ?`)
             .bind(key, file.type, bytes.byteLength, await sha256Base64(bytes), now, alternativeId, media.version_id),
           auditStatement(env, String(media.workspace_id), String(user.id), "alternative.image_uploaded", "alternative", alternativeId, { contentType: file.type, size: bytes.byteLength }, now),
@@ -48,12 +50,10 @@ export async function mediaRoutes(request: Request, env: Env, url: URL): Promise
     if (role !== "admin" && (!isAssignedExpert || ["draft", "archived"].includes(String(media.research_status)))) return json({ error: "Изображение не найдено." }, 404);
     if (!media.image_object_key) return json({ error: "Для этого объекта изображение ещё не загружено." }, 404);
     try {
-      const object = await env.IMAGES.get(String(media.image_object_key));
-      if (!object) return json({ error: "Файл изображения не найден." }, 404);
-      const headers = new Headers({ "cache-control": "private, no-store", "x-content-type-options": "nosniff", "content-disposition": "inline" });
-      object.writeHttpMetadata(headers);
-      headers.set("content-type", String(media.image_content_type ?? object.httpMetadata?.contentType ?? "application/octet-stream"));
-      return new Response(object.body, { headers });
+      const stored = await env.DB.prepare("SELECT bytes FROM alternative_images WHERE alternative_id = ?").bind(alternativeId).first<{ bytes: ArrayBuffer | number[] }>();
+      if (!stored) return json({ error: "Файл изображения не найден." }, 404);
+      const bytes = stored.bytes instanceof ArrayBuffer ? stored.bytes : new Uint8Array(stored.bytes);
+      return new Response(bytes, { headers: { "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff", "content-disposition": "inline", "content-type": String(media.image_content_type ?? "application/octet-stream") } });
     } catch { return json({ error: "Не удалось получить изображение." }, 500); }
   }
 

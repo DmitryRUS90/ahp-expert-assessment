@@ -20,6 +20,22 @@ function parseCriteriaTree(text) {
   return criteria;
 }
 
+// A picture is stored in the database, so it is shrunk in the browser to at most 1600 px and about 1.5 MB.
+const LIMIT = 1_500_000;
+async function shrink(file) {
+  if (file.size <= LIMIT) return file;
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) throw new Error(`Не удалось прочитать «${file.name}».`);
+  const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+  const canvas = new OffscreenCanvas(Math.round(bitmap.width * scale), Math.round(bitmap.height * scale));
+  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  for (const quality of [0.85, 0.7, 0.55, 0.4]) {
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
+    if (blob.size <= LIMIT) return new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" });
+  }
+  throw new Error(`«${file.name}» слишком большое даже после сжатия.`);
+}
+
 export async function editorView(ctx, researchId) {
   const data = await api(`/api/researches/${researchId}`);
   if (data.research.status !== "draft") { location.replace(`#/research/${researchId}`); return { nodes: [] }; }
@@ -57,12 +73,12 @@ export async function editorView(ctx, researchId) {
   const objects = h("ol", { class: "objects" });
   const imageNote = h("p", { class: "hint" });
   // Files are placed in the order of their names (2 before 10), one per object.
-  const bulk = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp", multiple: true, onchange: () => {
-    const files = [...bulk.files].sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
+  const bulk = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp", multiple: true, onchange: async () => {
+    let files = [...bulk.files].sort((a, b) => a.name.localeCompare(b.name, "ru", { numeric: true }));
     bulk.value = "";
     if (files.length > 200) { toast("Не больше 200 объектов.", true); return; }
-    const large = files.filter((item) => item.size > 5 * 1024 * 1024);
-    if (large.length) { toast(`Больше 5 МБ: ${large.map((item) => item.name).join(", ")}. Уменьшите эти файлы и выберите снова.`, true); return; }
+    toast("Подготавливаю изображения…");
+    try { files = await Promise.all(files.map(shrink)); } catch (error) { toast(error.message, true); return; }
     files.forEach((chosen, index) => {
       const item = drafts[index] ??= { id: null, title: `Объект ${index + 1}`, hasImage: false, imageUrl: null };
       // A name typed by the administrator stays; a default one is replaced by the file name.
@@ -79,16 +95,16 @@ export async function editorView(ctx, researchId) {
   function drawObjects() {
     bulkButton.hidden = presentation !== "image";
     const withImage = drafts.filter((item) => item.file || item.hasImage).length;
-    imageNote.textContent = presentation === "image" ? `Изображения: ${withImage} из ${drafts.length}. JPEG, PNG или WebP до 5 МБ; для запуска нужны все.` : "";
+    imageNote.textContent = presentation === "image" ? `Изображения: ${withImage} из ${drafts.length}. JPEG, PNG или WebP; крупные сжимаются сами. Для запуска нужны все.` : "";
     objects.replaceChildren(...drafts.map((item, index) => {
       const title = h("input", { type: "text", class: "input", required: true, maxlength: "180", value: item.title ?? `Объект ${index + 1}`, "aria-label": `Название объекта ${index + 1}`,
         oninput: () => { item.title = title.value; changed = true; } });
       if (presentation !== "image") return h("li", {}, title);
-      const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp", onchange: () => {
+      const file = h("input", { type: "file", accept: "image/jpeg,image/png,image/webp", onchange: async () => {
         const chosen = file.files?.[0];
         if (!chosen) return;
-        if (chosen.size > 5 * 1024 * 1024) { toast("Размер одного изображения не должен превышать 5 МБ.", true); file.value = ""; return; }
-        item.file = chosen; item.previewUrl = URL.createObjectURL(chosen); changed = true; drawObjects();
+        try { item.file = await shrink(chosen); } catch (error) { toast(error.message, true); return; }
+        item.previewUrl = URL.createObjectURL(item.file); changed = true; drawObjects();
       } });
       const source = item.previewUrl || (item.hasImage && item.imageUrl);
       return h("li", { class: "with-image" },

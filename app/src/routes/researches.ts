@@ -16,9 +16,6 @@ export async function researchRoutes(request: Request, env: Env, url: URL): Prom
     if (await workspaceRole(env, String(user.id), research.workspace_id) !== "admin") return json({ error: "Исследование не найдено." }, 404);
     const versionIds = await env.DB.prepare("SELECT id FROM research_versions WHERE research_id = ?").bind(researchId).all<{ id: string }>();
     const versions = (versionIds.results ?? []).map((row) => row.id);
-    const imageRows = versions.length ? await env.DB.prepare(`SELECT image_object_key FROM research_alternatives WHERE research_version_id IN (${versions.map(() => "?").join(",")}) AND image_object_key IS NOT NULL`).bind(...versions).all<{ image_object_key: string }>() : { results: [] };
-    const exportRows = await env.DB.prepare(`SELECT object_key FROM export_jobs WHERE calculation_run_id IN
-      (SELECT cr.id FROM calculation_runs cr JOIN research_versions rv ON rv.id = cr.research_version_id WHERE rv.research_id = ?) AND object_key IS NOT NULL`).bind(researchId).all<{ object_key: string }>();
     const now = new Date().toISOString();
     const statements: D1Statement[] = [
       // While experts are still answering, their work cannot be destroyed.
@@ -42,6 +39,7 @@ export async function researchRoutes(request: Request, env: Env, url: URL): Prom
       env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'subcriterion'").bind(researchId),
       env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'criterion'").bind(researchId),
       env.DB.prepare("DELETE FROM hierarchy_nodes WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?) AND node_type = 'goal'").bind(researchId),
+      env.DB.prepare("DELETE FROM alternative_images WHERE alternative_id IN (SELECT id FROM research_alternatives WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?))").bind(researchId),
       env.DB.prepare("DELETE FROM research_alternatives WHERE research_version_id IN (SELECT id FROM research_versions WHERE research_id = ?)").bind(researchId),
       env.DB.prepare("UPDATE audit_events SET research_id = NULL WHERE research_id = ?").bind(researchId),
       env.DB.prepare("DELETE FROM outbox_events WHERE aggregate_id = ?").bind(researchId),
@@ -54,7 +52,6 @@ export async function researchRoutes(request: Request, env: Env, url: URL): Prom
       if (isGuardFailure(error)) return json({ error: "Идёт оценивание и уже есть ответы экспертов. Удалить исследование можно после его завершения." }, 409);
       throw error;
     }
-    if (env.IMAGES) await Promise.all([...(imageRows.results ?? []).map((row) => env.IMAGES.delete(row.image_object_key).catch((error) => console.error("Research image cleanup failed", error))), ...(exportRows.results ?? []).map((row) => env.IMAGES.delete(row.object_key).catch((error) => console.error("Research export cleanup failed", error)))]);
     return json({ status: "deleted" });
   }
 
@@ -112,8 +109,10 @@ export async function researchRoutes(request: Request, env: Env, url: URL): Prom
       if (!title || title.length > 200 || !objective || objective.length > 4000 || !Array.isArray(expertIds) || expertIds.length > 500 || expertIds.some((id) => typeof id !== "string") || new Set(expertIds).size !== expertIds.length || (opensAt !== null && !Number.isFinite(opensAt)) || (closesAt !== null && !Number.isFinite(closesAt)) || (opensAt !== null && closesAt !== null && closesAt <= opensAt)) {
         return json({ error: "Проверьте название, цель, список экспертов и сроки: окончание должно быть позже начала." }, 422);
       }
-      for (const expertId of expertIds as string[]) {
-        if (await workspaceRole(env, expertId, String(research.workspace_id)) !== "expert") return json({ error: "В списке есть пользователь, который не является экспертом этого пространства." }, 422);
+      if ((expertIds as string[]).length) {
+        const ok = await env.DB.prepare(`SELECT COUNT(*) AS n FROM workspace_memberships WHERE workspace_id = ? AND role = 'expert' AND is_active = 1 AND user_id IN (SELECT value FROM json_each(?))`)
+          .bind(String(research.workspace_id), JSON.stringify(expertIds)).first<{ n: number }>();
+        if (Number(ok?.n ?? 0) !== (expertIds as string[]).length) return json({ error: "В списке есть пользователь, который не является экспертом этого пространства." }, 422);
       }
       const now = new Date().toISOString();
       const openIso = opensAt === null ? null : new Date(opensAt).toISOString();
@@ -147,11 +146,10 @@ export async function researchRoutes(request: Request, env: Env, url: URL): Prom
         AND NOT EXISTS (SELECT 1 FROM hierarchy_nodes child WHERE child.parent_id = c.id AND child.node_type = 'subcriterion')`)
         .bind(versionId).all<{ id: string }>();
       if (!leaves.results?.length) return json({ error: "Добавьте хотя бы один критерий." }, 422);
-      for (const leaf of leaves.results) {
-        const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM hierarchy_nodes WHERE research_version_id = ? AND parent_id = ? AND node_type = 'alternative'")
-          .bind(versionId, leaf.id).first<{ count: number }>();
-        if (Number(count?.count ?? 0) < 2) return json({ error: "Для каждого критерия или подкритерия добавьте минимум две альтернативы." }, 422);
-      }
+      const thin = await env.DB.prepare(`SELECT 1 AS thin FROM hierarchy_nodes c WHERE c.research_version_id = ? AND c.node_type IN ('criterion','subcriterion')
+        AND NOT EXISTS (SELECT 1 FROM hierarchy_nodes child WHERE child.parent_id = c.id AND child.node_type = 'subcriterion')
+        AND (SELECT COUNT(*) FROM hierarchy_nodes a WHERE a.parent_id = c.id AND a.node_type = 'alternative') < 2 LIMIT 1`).bind(versionId).first();
+      if (thin) return json({ error: "Для каждого критерия или подкритерия добавьте минимум две альтернативы." }, 422);
       if (research.alternative_presentation === "image") {
         const images = await env.DB.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN image_object_key IS NOT NULL THEN 1 ELSE 0 END) AS uploaded
           FROM research_alternatives WHERE research_version_id = ?`).bind(versionId).first<{ total: number; uploaded: number }>();

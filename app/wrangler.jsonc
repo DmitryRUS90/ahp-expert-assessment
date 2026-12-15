@@ -17,12 +17,8 @@
       "migrations_dir": "migrations"
     }
   ],
-  "r2_buckets": [
-    {
-      "binding": "IMAGES",
-      "bucket_name": "ahp-expert-assessment-images"
-    }
-  ],
+  // Free Workers plan: 10 ms of CPU per request. Raise to 100000 after moving to the paid plan.
+  "vars": { "PBKDF2_ITERATIONS": "10000" },
   "triggers": {
     "crons": ["*/5 * * * *"]
   }
