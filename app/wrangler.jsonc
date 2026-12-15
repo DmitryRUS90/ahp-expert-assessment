@@ -13,7 +13,7 @@
     {
       "binding": "DB",
       "database_name": "ahp-expert-assessment",
-      "database_id": "00000000-0000-0000-0000-000000000001",
+      "database_id": "30a275d3-2792-4bf4-ad33-2516db81a788",
       "migrations_dir": "migrations"
     }
   ],
