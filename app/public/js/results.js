@@ -25,13 +25,23 @@ function tabs(items, initial) {
 
 /* ---------- Blocks shared by all three pages ---------- */
 
+/** Small picture of an object; a click opens it larger. */
+const thumbUrl = (url) => `${url}${url.includes("?") ? "&" : "?"}size=thumb`;
+function picture(item, { large = false } = {}) {
+  if (!item.imageUrl) return null;
+  return h("button", { type: "button", class: `result-pic${large ? " result-pic-large" : ""}`, "aria-label": `Увеличить: ${item.title}`,
+    onclick: () => dialog({ title: item.title, cancelLabel: "Закрыть", content: h("img", { class: "pic-full", src: item.imageUrl, alt: item.title }) }) },
+    h("img", { src: thumbUrl(item.imageUrl), alt: item.title, loading: "lazy" }));
+}
+
 function hero(alternatives, sensitivity) {
   const ranked = rankRows(alternatives);
   const [first, second] = ranked;
   const leaders = ranked.filter((item) => item.place === first.place);
   if (leaders.length > 1) {
-    return h("section", { class: "hero" }, h("span", { class: "hero-label" }, "Равный результат"),
-      h("strong", {}, leaders.map((item) => item.title).join(" и ")), h("p", {}, "Эти объекты получили одинаковый балл и делят первое место."));
+    return h("section", { class: "hero" }, h("div", { class: "hero-text" }, h("span", { class: "hero-label" }, "Равный результат"),
+      h("strong", {}, leaders.map((item) => item.title).join(" и ")), h("p", {}, "Эти объекты получили одинаковый балл и делят первое место.")),
+      leaders.some((item) => item.imageUrl) ? h("div", { class: "hero-pics" }, leaders.slice(0, 3).map((item) => picture(item, { large: true }))) : null);
   }
   const gap = second ? first.score - second.score : 0;
   const close = second && gap < CLOSE_GAP * first.score;
@@ -39,17 +49,20 @@ function hero(alternatives, sensitivity) {
   const text = !second ? "" : close
     ? `Отрыв от «${second.title}» — всего ${decimal(gap)} балла: результаты близки.${fragile ? " Лидер может смениться при других весах критериев." : ""}`
     : `Отрыв от «${second.title}» — ${decimal(gap)} балла.${fragile ? " При других весах критериев лидер может быть иным." : sensitivity?.available ? " Изменение веса любого одного критерия лидера не меняет." : ""}`;
-  return h("section", { class: "hero" }, h("span", { class: "hero-label" }, "Лидирует"), h("strong", {}, first.title), text ? h("p", {}, text) : null);
+  return h("section", { class: "hero" }, h("div", { class: "hero-text" }, h("span", { class: "hero-label" }, "Лидирует"), h("strong", {}, first.title), text ? h("p", {}, text) : null),
+    first.imageUrl ? h("div", { class: "hero-pics" }, picture(first, { large: true })) : null);
 }
 
-function ranking(alternatives, { title = "Рейтинг", note } = {}) {
-  const ranked = rankRows(alternatives);
+function ranking(alternatives, { title = "Рейтинг", note, images } = {}) {
+  const ranked = rankRows(alternatives).map((item) => ({ ...item, imageUrl: item.imageUrl ?? images?.get(item.id) }));
   const top = Math.max(ranked[0]?.score ?? 0, 1e-9);
   return h("section", { class: "card stack" }, h("h2", {}, title),
-    h("ol", { class: "bars" }, ranked.map((item) => h("li", { class: item.place === ranked[0].place ? "leader" : "" },
-      h("div", { class: "bar-head" }, h("span", {}, h("b", {}, item.place), " ", item.title), h("span", { class: "score" }, decimal(item.score))),
-      h("div", { class: "bar" }, h("div", { style: `width:${(item.score / top * 100).toFixed(1)}%` })),
-      item.min !== undefined && item.max !== undefined ? h("small", {}, `у экспертов от ${decimal(item.min)} до ${decimal(item.max)}`) : null))),
+    h("ol", { class: "bars" }, ranked.map((item) => h("li", { class: `${item.place === ranked[0].place ? "leader" : ""}${item.imageUrl ? " with-pic" : ""}` },
+      picture(item),
+      h("div", { class: "bar-body" },
+        h("div", { class: "bar-head" }, h("span", {}, h("b", {}, item.place), " ", item.title), h("span", { class: "score" }, decimal(item.score))),
+        h("div", { class: "bar" }, h("div", { style: `width:${(item.score / top * 100).toFixed(1)}%` })),
+        item.min !== undefined && item.max !== undefined ? h("small", {}, `у экспертов от ${decimal(item.min)} до ${decimal(item.max)}`) : null)))),
     note ? h("p", { class: "hint" }, note) : null);
 }
 
@@ -243,7 +256,7 @@ export async function ownResultsView(ctx, assignmentId) {
   ];
   const items = [
     (report || data.submitted) && { key: "total", label: "Общий итог", content: () => report ? total(report) : h("div", { class: "card" }, empty("Общий результат появится, когда все эксперты отправят анкеты или закончится срок оценивания.")) },
-    own && { key: "own", label: "Мой результат", content: () => h("div", { class: "split" }, ranking(own.alternatives, { title: "Ваш рейтинг" }),
+    own && { key: "own", label: "Мой результат", content: () => h("div", { class: "split" }, ranking(own.alternatives, { title: "Ваш рейтинг", images: new Map((report?.result.alternatives ?? []).filter((item) => item.imageUrl).map((item) => [item.id, item.imageUrl])) }),
       h("div", { class: "stack" }, weights(report?.criteria ?? [], own.criterionWeights))) },
   ].filter(Boolean);
   return { title: data.assignment.title, nodes: appFrame(ctx, "researches", head,

@@ -83,5 +83,11 @@ export async function buildGroupReport(env: Env, research: Record<string, unknow
     criteria: nodes.filter((node) => node.node_type === "criterion" || node.node_type === "subcriterion").map(({ id, parent_id, node_type, position, title }) => ({ id, parentId: parent_id, type: node_type, position, title })),
     result: JSON.parse(String(run.result_json)),
   };
+  // Objects that have a picture: the pages show a small one next to the name.
+  const pictured = new Set(((await env.DB.prepare("SELECT id FROM research_alternatives WHERE research_version_id = ? AND image_object_key IS NOT NULL")
+    .bind(run.research_version_id).all<{ id: string }>()).results ?? []).map((row) => row.id));
+  for (const item of report.result.alternatives as Array<{ id: string; imageUrl?: string }>) {
+    if (pictured.has(item.id)) item.imageUrl = `/api/researches/${research.id}/alternatives/${item.id}/image`;
+  }
   return { report, run, nodes, assignments, individuals };
 }

@@ -3,6 +3,7 @@ import { json } from "../http";
 import { currentUser, randomToken } from "../security";
 import { workspaceRole, auditStatement } from "../db";
 import { buildGroupReport } from "./reports";
+import { imageResponse } from "./media";
 
 /** Below this many experts the spread of scores is the individual answers themselves, so it is not published. */
 const SPREAD_MIN_EXPERTS = 3;
@@ -14,6 +15,8 @@ const SPREAD_MIN_EXPERTS = 3;
 export async function shareRoutes(request: Request, env: Env, url: URL): Promise<Response | null> {
   const publicRoute = url.pathname.match(/^\/api\/public\/results\/([A-Za-z0-9_-]{20,64})$/);
   if (publicRoute && request.method === "GET") return publicResult(env, publicRoute[1]);
+  const publicImage = url.pathname.match(/^\/api\/public\/results\/([A-Za-z0-9_-]{20,64})\/image\/([0-9a-f-]{32,36})$/i);
+  if (publicImage && request.method === "GET") return publicPicture(env, publicImage[1], publicImage[2], url.searchParams.get("size") === "thumb");
 
   const route = url.pathname.match(/^\/api\/researches\/([0-9a-f-]{36})\/share$/i);
   if (!route || !["GET", "POST", "DELETE"].includes(request.method)) return null;
@@ -62,7 +65,19 @@ async function publicResult(env: Env, token: string): Promise<Response> {
     criteria: report.criteria,
     result: {
       ...report.result,
-      alternatives: result.alternatives.map(({ id, title, score, rank, min, max }) => ({ id, title, score, rank, ...(spread ? { min, max } : {}) })),
+      alternatives: result.alternatives.map(({ id, title, score, rank, min, max, imageUrl }) => ({ id, title, score, rank, ...(spread ? { min, max } : {}),
+        ...(imageUrl ? { imageUrl: `/api/public/results/${token}/image/${id}` } : {}) })),
     },
   });
+}
+
+/** A picture of an object of the published research behind the link; nothing else can be asked for. */
+async function publicPicture(env: Env, token: string, alternativeId: string, thumb: boolean): Promise<Response> {
+  const row = await env.DB.prepare(`SELECT a.image_content_type FROM share_links l
+    JOIN publication_states ps ON ps.research_id = l.research_id AND ps.state = 'published'
+    JOIN calculation_runs cr ON cr.id = ps.calculation_run_id
+    JOIN research_alternatives a ON a.research_version_id = cr.research_version_id
+    WHERE l.token = ? AND a.id = ? AND a.image_object_key IS NOT NULL`).bind(token, alternativeId).first<{ image_content_type: string | null }>();
+  if (!row) return json({ error: "Изображение не найдено." }, 404);
+  return imageResponse(env, alternativeId, row.image_content_type ?? "application/octet-stream", thumb, "public, max-age=3600");
 }

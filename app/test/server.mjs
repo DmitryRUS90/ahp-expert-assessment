@@ -17,6 +17,10 @@ const freePort = () => new Promise((resolve) => {
 
 export const PASSWORD = "test-password-123";
 
+// Minimal valid files: only the signature is checked by the service.
+const PNG = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
+const JPEG = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0]);
+
 export async function startServer() {
   const state = mkdtempSync(join(tmpdir(), "ahp-test-"));
   execFileSync(wrangler, ["d1", "migrations", "apply", "DB", "--local", "--persist-to", state], { cwd: root, env, stdio: "pipe" });
@@ -68,15 +72,22 @@ export async function startServer() {
   }
 
   /** Creates a research with its structure; activates it unless `activate` is false. */
-  async function research({ experts, method = "rating_1_7", criteria = ["K"], alternatives = ["A", "B"], closesInMs = 3600_000, activate = true }) {
+  async function research({ experts, method = "rating_1_7", criteria = ["K"], alternatives = ["A", "B"], closesInMs = 3600_000, activate = true, images = false }) {
     const created = await request("POST", `/api/workspaces/${workspaceId}/researches`, { cookie: admin, body: {
-      title: `Study ${++counter}`, objective: "o", timezone: "UTC", method, presentation: "text",
+      title: `Study ${++counter}`, objective: "o", timezone: "UTC", method, presentation: images ? "image" : "text",
       closesAt: new Date(Date.now() + closesInMs).toISOString(), expertIds: experts.map((item) => item.id) } });
     if (created.status !== 201) throw new Error(`research: ${created.status} ${JSON.stringify(created.data)}`);
     const id = created.data.research.id;
-    const saved = await request("PUT", `/api/researches/${id}`, { cookie: admin, body: { goal: "g", presentation: "text",
+    const saved = await request("PUT", `/api/researches/${id}`, { cookie: admin, body: { goal: "g", presentation: images ? "image" : "text",
       criteria: criteria.map((title) => ({ title, subcriteria: [] })), alternatives: alternatives.map((title) => ({ title })) } });
     if (saved.status !== 200) throw new Error(`structure: ${saved.status} ${JSON.stringify(saved.data)}`);
+    if (images) for (const [index, item] of saved.data.alternatives.entries()) {
+      const form = new FormData();
+      form.append("image", new File([PNG], "a.png", { type: "image/png" }), "a.png");
+      if (index === 0) form.append("thumb", new File([JPEG], "t.jpg", { type: "image/jpeg" }), "t.jpg");
+      const sent = await fetch(`${base}/api/researches/${id}/alternatives/${item.id}/image`, { method: "POST", body: form, headers: { cookie: admin } });
+      if (sent.status !== 200) throw new Error(`image: ${sent.status} ${await sent.text()}`);
+    }
     if (activate) {
       const started = await request("POST", `/api/researches/${id}/activate`, { cookie: admin, body: {} });
       if (started.status !== 200) throw new Error(`activate: ${started.status} ${JSON.stringify(started.data)}`);

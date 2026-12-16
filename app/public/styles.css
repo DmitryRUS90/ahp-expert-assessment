@@ -186,6 +186,15 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .split > :first-child { flex: 999 1 520px; }
 .split > :last-child { flex: 1 1 280px; }
 .bars { list-style: none; padding: 0; display: flex; flex-direction: column; gap: 18px; }
+.bars li.with-pic { display: flex; align-items: center; gap: 14px; }
+.bar-body { flex: 1 1 auto; min-width: 0; }
+.result-pic { flex: none; width: 64px; height: 64px; padding: 0; border: 1px solid var(--line, rgba(127,127,127,.35)); border-radius: 10px; overflow: hidden; background: var(--track); cursor: zoom-in; }
+.result-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.result-pic-large { width: 132px; height: 132px; border-radius: 14px; border-color: rgba(255,255,255,.35); }
+.hero:has(.hero-pics) { flex-direction: row; align-items: center; justify-content: space-between; gap: 20px; }
+.hero-text { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.hero-pics { display: flex; gap: 10px; flex: none; }
+.pic-full { display: block; max-width: 100%; max-height: 70vh; margin: 0 auto; border-radius: 8px; }
 .bar-head { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 7px; overflow-wrap: anywhere; }
 .bar-head b { display: inline-block; min-width: 18px; }
 .score { font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -265,6 +274,8 @@ textarea.input { resize: vertical; line-height: 1.5; }
   .auth-card { padding: 24px; }
   .assignment-side { align-items: flex-start; }
   .hero { padding: 20px; }
+  .hero:has(.hero-pics) { flex-direction: column; align-items: flex-start; }
+  .result-pic-large { width: 96px; height: 96px; }
   .hero strong { font-size: 28px; }
 
   /* The research table turns into cards. */

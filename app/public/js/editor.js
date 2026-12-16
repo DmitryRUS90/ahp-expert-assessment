@@ -36,6 +36,20 @@ async function shrink(file) {
   throw new Error(`«${file.name}» слишком большое даже после сжатия.`);
 }
 
+/** A small copy (up to 360 px) shown on the results pages instead of the full picture. */
+async function makeThumb(file) {
+  const bitmap = await createImageBitmap(file).catch(() => null);
+  if (!bitmap) return null;
+  const scale = Math.min(1, 360 / Math.max(bitmap.width, bitmap.height));
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(bitmap.width * scale)), Math.max(1, Math.round(bitmap.height * scale)));
+  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  for (const quality of [0.8, 0.6, 0.4]) {
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality });
+    if (blob.size <= 150_000) return blob;
+  }
+  return null;
+}
+
 export async function editorView(ctx, researchId) {
   const data = await api(`/api/researches/${researchId}`);
   if (data.research.status !== "draft") { location.replace(`#/research/${researchId}`); return { nodes: [] }; }
@@ -125,6 +139,8 @@ export async function editorView(ctx, researchId) {
       toast(`Загружаю изображения: ${index + 1} из ${uploads.length}…`);
       const body = new FormData();
       body.append("image", item.file, item.file.name);
+      const thumb = await makeThumb(item.file).catch(() => null);
+      if (thumb) body.append("thumb", thumb, "thumb.jpg");
       const uploaded = await api(`/api/researches/${researchId}/alternatives/${item.id}/image`, { method: "POST", body });
       item.file = null; item.previewUrl = null; item.hasImage = true; item.imageUrl = uploaded.imageUrl;
     }

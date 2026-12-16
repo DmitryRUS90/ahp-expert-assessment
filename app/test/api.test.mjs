@@ -302,6 +302,30 @@ describe("public link to results", () => {
     assert.equal((await api.request("GET", `/api/public/results/${token}`)).status, 404);
   });
 
+  test("pictures of the objects reach the results and the public page, small copies when stored", async () => {
+    const person = await api.expert();
+    const id = await api.research({ experts: [person], images: true });
+    await answerAll(person, id);
+    const report = (await api.request("GET", `/api/researches/${id}/report`, { cookie: api.admin })).data;
+    const [first, second] = report.result.alternatives;
+    assert.ok(first.imageUrl && second.imageUrl);
+    assert.equal((await api.request("GET", `${first.imageUrl}?size=thumb`, { cookie: api.admin })).headers.get("content-type"), "image/jpeg");
+    assert.equal((await api.request("GET", `${second.imageUrl}?size=thumb`, { cookie: api.admin })).headers.get("content-type"), "image/png");
+    assert.equal((await api.request("GET", first.imageUrl)).status, 401);
+
+    const { token } = (await api.request("POST", `/api/researches/${id}/share`, { cookie: api.admin })).data.link;
+    const open = (await api.request("GET", `/api/public/results/${token}`)).data;
+    for (const item of open.result.alternatives) {
+      assert.ok(item.imageUrl.startsWith(`/api/public/results/${token}/image/`));
+      assert.equal((await api.request("GET", item.imageUrl)).status, 200);
+    }
+    const other = await api.research({ experts: [person], images: true });
+    const foreign = (await api.request("GET", `/api/researches/${other}`, { cookie: api.admin })).data.alternatives[0].id;
+    assert.equal((await api.request("GET", `/api/public/results/${token}/image/${foreign}`)).status, 404);
+    assert.equal((await api.request("DELETE", `/api/researches/${id}/share`, { cookie: api.admin })).status, 200);
+    assert.equal((await api.request("GET", open.result.alternatives[0].imageUrl)).status, 404);
+  });
+
   test("with fewer than three experts the spread is not published; deleting the research drops the link", async () => {
     const person = await api.expert();
     const id = await api.research({ experts: [person] });
